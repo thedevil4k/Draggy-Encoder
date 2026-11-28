@@ -8,6 +8,7 @@ afirmar —o desmentir— que el render aprovecha la GPU.
 
 from __future__ import annotations
 
+import os
 import shutil
 import statistics
 import subprocess
@@ -18,6 +19,25 @@ _QUERY = (
     "utilization.gpu,utilization.memory,utilization.encoder,"
     "utilization.decoder,memory.used"
 )
+
+
+def _hidden_process_kwargs() -> dict:
+    """Oculta la consola del helper en Windows.
+
+    Este muestreador corre cada segundo durante todo el render. Sin
+    ``CREATE_NO_WINDOW`` cada ``nvidia-smi`` abre y cierra una ventana de
+    consola encima de lo que esté haciendo el usuario: con un render largo la
+    máquina se vuelve inusable aunque la GPU vaya sobrada (reportado).
+    """
+    if os.name != "nt":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "startupinfo": startupinfo,
+    }
 
 
 def _p95(values: list[float]) -> float:
@@ -59,6 +79,7 @@ class GpuSampler(threading.Thread):
                 capture_output=True,
                 text=True,
                 timeout=5,
+                **_hidden_process_kwargs(),
             )
             if result.returncode != 0:
                 return None

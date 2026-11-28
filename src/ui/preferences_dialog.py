@@ -361,22 +361,23 @@ class PreferencesDialog(QDialog):
         # --------- Section: AI performance (P1 + P2) ---------
         perf_group = self._build_section(
             "AI performance",
-            "Tres ajustes, los dos primeros apagados/conservadores por "
-            "defecto.\n\n"
+            "Tres ajustes. GPU post-processing e Inference precision (FP16) "
+            "vienen ACTIVADOS por defecto; el detalle es conservador.\n\n"
             "GPU post-processing: mueve a la tarjeta gráfica el trabajo que "
-            "hoy hace el procesador DESPUÉS de la IA (pasar el resultado a "
+            "hacía el procesador DESPUÉS de la IA (pasar el resultado a "
             "uint8, invertir canales y encogerlo al tamaño de salida). Medido "
-            "en una RTX 3060 con RealESR AnimeVideo v3 y 720x480 -> 720p: "
-            "7,1 fps -> 15,2 fps (fp32) y -> 22,3 fps con FP16, con la misma "
-            "imagen (la diferencia media es de 0,17 niveles sobre 255). La app "
-            "comprueba el resultado contra el camino clásico antes de usarlo "
-            "y, si algo no cuadra, sigue por el camino de siempre y te avisa "
-            "en el panel de tareas.\n\n"
-            "Inference precision: 'Model default' no convierte nada (es lo de "
-            "siempre). 'FP16' calcula a media precisión y 'FP32' fuerza "
-            "precisión completa. En el backend ONNX la ganancia de FP16 se "
-            "aprovecha sobre todo CON GPU post-processing activado; en "
-            "PyTorch ya se usa media precisión por defecto.\n\n"
+            "en una RTX 3060 con RealESR AnimeVideo v3 y 768x576 -> x4 -> "
+            "960x720: 3,7 fps -> 16,4 fps, con la misma imagen (la diferencia "
+            "media es de 0,17 niveles sobre 255). La app comprueba el "
+            "resultado contra el camino clásico antes de usarlo y, si algo no "
+            "cuadra, sigue por el camino de siempre y te avisa en el panel de "
+            "tareas.\n\n"
+            "Inference precision: 'FP16' es el default y calcula a media "
+            "precisión; 'Model default' no convierte nada y 'FP32' fuerza "
+            "precisión completa. Medido con AnimeVideo v3: FP16 pasa de 86,5 "
+            "a 55,3 ms/frame y la imagen difiere en 1 nivel sobre 255 de "
+            "máximo. En el backend ONNX la ganancia se aprovecha CON GPU "
+            "post-processing; en PyTorch ya se usa media precisión.\n\n"
             "Upscale input detail: cuánta resolución de la fuente ve el modelo "
             "de upscaling. 'Best' es 1:1 y es lo de siempre. Bajarlo reduce los "
             "píxeles que procesa el modelo (su coste es proporcional a ellos) "
@@ -394,10 +395,12 @@ class PreferencesDialog(QDialog):
         )
         perf_group_layout = perf_group.layout()
         self.chk_gpu_post = QCheckBox(
-            "GPU post-processing (experimental, validates itself before use)"
+            "GPU post-processing (recommended, validates itself before use)"
         )
         self.chk_gpu_post.setToolTip(
             "Pre/post-proceso dentro del grafo ONNX y reescalado en la GPU.\n"
+            "Activado por defecto: es lo que evita que la CPU haga ~135 ms "
+            "de trabajo por frame que la tarjeta puede hacer en unos pocos.\n"
             "Si la autocomprobación falla, el render usa el camino clásico."
         )
         perf_group_layout.addWidget(self.chk_gpu_post)
@@ -408,8 +411,8 @@ class PreferencesDialog(QDialog):
         precision_label.setStyleSheet("color: #a0a0b0; font-size: 11px;")
         precision_row.addWidget(precision_label)
         self.cmb_precision = QComboBox()
+        self.cmb_precision.addItem("FP16 (half precision, faster — default)", "fp16")
         self.cmb_precision.addItem("Model default (no conversion)", "model")
-        self.cmb_precision.addItem("FP16 (half precision, faster)", "fp16")
         self.cmb_precision.addItem("FP32 (full precision)", "fp32")
         self.cmb_precision.setMinimumWidth(240)
         self.cmb_precision.setToolTip(
@@ -879,11 +882,11 @@ class PreferencesDialog(QDialog):
             self.chk_insecure_checkpoint.setChecked(
                 bool(preferences.get(_INSECURE_CHECKPOINT_KEY, False))
             )
-            # Rendimiento IA: ambos conservadores por defecto.
+            # Rendimiento IA: GPU post activado por defecto (ver gpu_post).
             self.chk_gpu_post.setChecked(
-                bool(preferences.get(_GPU_POST_KEY, False))
+                bool(preferences.get(_GPU_POST_KEY, True))
             )
-            precision = str(preferences.get(_PRECISION_KEY, "model") or "model")
+            precision = str(preferences.get(_PRECISION_KEY, "fp16") or "fp16")
             precision = precision.strip().lower()
             if precision in ("fp16", "half", "16", "float16"):
                 precision = "fp16"
@@ -921,8 +924,10 @@ class PreferencesDialog(QDialog):
             self.chk_health_check.setChecked(True)
             self.chk_remember_codec.setChecked(True)
             self.chk_insecure_checkpoint.setChecked(False)
-            self.chk_gpu_post.setChecked(False)
-            self.cmb_precision.setCurrentIndex(0)
+            self.chk_gpu_post.setChecked(True)
+            self.cmb_precision.setCurrentIndex(
+                max(0, self.cmb_precision.findData("fp16"))
+            )
             self.cmb_detail.setCurrentIndex(0)
             self.txt_hf_token.setText("")
             self._sync_detail_availability()

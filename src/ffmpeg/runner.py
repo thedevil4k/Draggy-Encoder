@@ -676,6 +676,47 @@ def keeps_all_audio(value):
     return parse_audio_stream_index(value) == KEEP_ALL_AUDIO
 
 
+def audio_title_args(settings):
+    """Argumentos ``-metadata`` para renombrar las pistas de audio de salida.
+
+    ``audio_track_titles`` es una lista alineada con las pistas de audio de
+    ENTRADA (el orden de ffprobe). El usuario puede cambiar una o varias; las
+    cadenas vacías conservan el título original. Si se conserva una sola
+    pista, su título se escribe en la pista 0 de salida; si se conservan
+    todas, el orden de salida es el de entrada.
+
+    Se aplica también con ``-c:a copy``: los metadatos de un stream copiado
+    se pueden sobrescribir sin recodificarlo. En MP4 se escribe además
+    ``handler_name``, que es el nombre que muestran muchos reproductores.
+    """
+    if not isinstance(settings, dict):
+        return []
+    if settings.get("audio") == "noaudio":
+        return []
+    titles = settings.get("audio_track_titles")
+    if not isinstance(titles, (list, tuple)):
+        return []
+    normalized = [str(title or "").strip() for title in titles]
+    if not any(normalized):
+        return []
+    selected = parse_audio_stream_index(settings.get("audio_stream_index", 0))
+    if selected == KEEP_ALL_AUDIO:
+        pairs = list(enumerate(normalized))
+    elif 0 <= selected < len(normalized):
+        pairs = [(0, normalized[selected])]
+    else:
+        return []
+    fmt = str(settings.get("format") or "").lower()
+    args = []
+    for out_index, title in pairs:
+        if not title:
+            continue
+        args.extend([f"-metadata:s:a:{out_index}", f"title={title}"])
+        if fmt in ("mp4", "mov", "m4v"):
+            args.extend([f"-metadata:s:a:{out_index}", f"handler_name={title}"])
+    return args
+
+
 def build_args(input_path, output_path, settings, loudnorm_meas=None):
     """Construye los argumentos de ffmpeg a partir de los ajustes.
 
@@ -812,6 +853,8 @@ def build_args(input_path, output_path, settings, loudnorm_meas=None):
             af = build_boost_filter(settings, loudnorm_meas)
             if af:
                 args.extend(["-af", af])
+
+    args.extend(audio_title_args(settings))
 
     # Formato contenedor
     fmt = settings.get("format", "mp4")

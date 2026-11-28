@@ -12,16 +12,21 @@ Así se pueden probar y usar sin arrastrar torch, Qt ni la cola de renders.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
 
 from src.ffmpeg.runner import (
-    build_boost_filter,
     get_audio_streams,
     get_subtitle_streams,
     get_video_info,
-    measurement_is_usable,
+)
+from src.processing.join import (
+    build_join_graph,
+    clips_from_settings,
+    join_duration,
+    validate_clips,
 )
 
 
@@ -33,27 +38,36 @@ TOOL_LABELS = {
     "delogo": "Remove watermark",
     "reverse": "Reverse video",
     "split": "Split video",
+    "join": "Join videos",
     "volume": "Change volume",
     "multiaudio": "Add audio tracks",
 }
 
 TOOL_DESCRIPTIONS = {
-    "screenshot": "Save one frame as a PNG or JPG image.",
-    "pixelate": "Replace the picture with large blocks. Good for hiding faces or details.",
-    "blur": "Apply a Gaussian blur to the whole frame.",
+    "screenshot": "Play the video, pause on the frame you want and save it as a "
+                   "PNG or JPG image.",
+    "pixelate": "Compare the original video with a pixelated version while both "
+                "play muted, then replace the picture with those blocks. Good "
+                "for hiding faces or details.",
+    "blur": "Compare the original video with a blurred version while both play "
+            "muted, then apply the Gaussian blur to the whole frame.",
     "stabilize": "Reduce camera shake with FFmpeg's deshake filter.",
     "delogo": "Interpolate the pixels inside a rectangle to hide a logo or watermark.",
     "reverse": "Play the clip backwards, audio included when present.",
     "split": "Cut the clip into equal-length parts. Parts are re-encoded for clean cuts.",
+    "join": "Put several videos one after another in the order you choose, "
+            "trimming each one. The clips are scaled to a common size and "
+            "joined into a single MP4 in the output folder.",
     "volume": "Raise or lower the audio gain without re-encoding the video.",
     "multiaudio": "Keep this video and add the audio of another episode (a "
                    "whole video file is fine) as extra selectable tracks, so "
                    "one file carries every dub. Nothing has to be extracted "
                    "first: the audio track you pick is copied straight in, "
-                   "together with the subtitles that file carries. Each "
-                   "added track can be loudness-normalised (EBU R128) so it "
-                   "matches the volume of the one already in the video, and "
-                   "carries its own delay when the dubs do not start together.",
+                   "together with the subtitles that file carries. Audio boost "
+                   "raises each track's peak to just below clipping, with an "
+                   "optional extra amplify per track or for all of them, and "
+                   "each dub carries its own delay when they do not start "
+                   "together.",
 }
 
 TOOL_SUFFIXES = {
@@ -64,6 +78,7 @@ TOOL_SUFFIXES = {
     "delogo": "_clean",
     "reverse": "_reversed",
     "split": "_parts",
+    "join": "_joined",
     "volume": "_volume",
     "multiaudio": "_multi",
 }
@@ -85,6 +100,12 @@ MEDIA_EXTENSIONS = VIDEO_EXTENSIONS + (
 # Desfase máximo que se admite por pista. Más que esto no es un desfase, es
 # otro montaje del episodio.
 MAX_DELAY_SECONDS = 30.0
+
+# Audio boost: deja el pico real de cada pista justo por debajo de 0 dBFS,
+# que es donde empieza la distorsión digital. El amplificado posterior es una
+# ganancia extra que el usuario puede sumar a propósito.
+BOOST_TARGET_PEAK_DBTP = -0.1
+MAX_AMPLIFY_DB = 24.0
 
 _VIDEO_ENCODE = ("-c:v", "libx264", "-preset", "veryfast", "-crf", "18")
 _AUDIO_ENCODE = ("-c:a", "aac", "-b:a", "192k")
@@ -109,9 +130,13 @@ class VideoToolPlan:
     # pasadas, ya fuera del hilo de la interfaz.
     options: dict = field(default_factory=dict)
     audio_track_count: int = 0
-    # [(indice_de_salida, ruta, indice_de_pista)] de las pistas que el worker
-    # tiene que medir antes del mux (añadidas y, opcionalmente, originales).
-    normalize_sources: list[tuple[int, str, int]] = field(
+    # Subtítulos de los ficheros añadidos, en el mismo orden que ``tracks``;
+    # el worker los necesita al rehacer el comando tras medir los picos.
+    subtitle_streams: list[list[dict]] = field(default_factory=list)
+    base_subtitle_count: int = 0
+    # [(indice_de_salida, ruta, indice_de_pista)] de las pistas cuyo pico hay
+    # que medir antes del mux (añadidas y, opcionalmente, originales).
+    boost_sources: list[tuple[int, str, int]] = field(
         default_factory=list
     )
     # [(indice_en_tracks, ruta, pista)] de los doblajes cuyo desfase hay que
@@ -145,6 +170,17 @@ def _audio_encode_args() -> list[str]:
     return list(_AUDIO_ENCODE)
 
 
+def _amplify_db(value, label="The amplify") -> float:
+    """Convierte el amplificado a dB y lo acota; fuera de rango es un error."""
+    db = _as_float(value, 0.0)
+    if not -MAX_AMPLIFY_DB <= db <= MAX_AMPLIFY_DB:
+        raise ValueError(
+            f"{label} must be between -{MAX_AMPLIFY_DB:g} and "
+            f"{MAX_AMPLIFY_DB:g} dB."
+        )
+    return db
+
+
 def _audio_track_entries(options: dict) -> list[dict]:
     """Normaliza ``options['tracks']`` a una lista de dicts validada."""
     raw = options.get("tracks")
@@ -176,12 +212,17 @@ def _audio_track_entries(options: dict) -> list[dict]:
                 f"The delay must be between -{MAX_DELAY_SECONDS:g} and "
                 f"{MAX_DELAY_SECONDS:g} seconds."
             )
+        amplify = _amplify_db(
+            item.get("amplify"),
+            f"The amplify of {os.path.basename(path)}",
+        )
         entries.append({
             "path": path,
             "stream": stream,
             "language": str(item.get("language") or "").strip(),
             "title": str(item.get("title") or "").strip(),
             "delay": delay,
+            "amplify": amplify,
         })
     return entries
 
@@ -199,19 +240,45 @@ def subtitle_is_text(stream: dict) -> bool:
     return codec in _TEXT_SUBTITLE_CODECS
 
 
-def _loudnorm_for(measurements: dict, out_index: int) -> str:
-    """Filtro de normalización de una pista de salida, con lo que se midió.
+def _peak_gain(measurements: dict, out_index: int) -> float | None:
+    """Ganancia que lleva el pico real medido a ``BOOST_TARGET_PEAK_DBTP``.
 
-    Con medición usable se usa el loudnorm lineal de dos pasadas; sin ella
-    (silencio digital, pista ilegible) cae a una pasada en vez de dejar la
-    pista sin normalizar.
+    ``input_tp`` es el true peak que devuelve loudnorm en su JSON de medición.
+    Si la pista no se pudo medir (silencio, valor no finito), no hay ganancia
+    de boost y se deja solo el amplificado que pida el usuario.
     """
+    if not isinstance(measurements, dict):
+        return None
     measured = measurements.get(out_index)
     if measured is None:
         measured = measurements.get(str(out_index))
-    return build_boost_filter(
-        {}, measured if measurement_is_usable(measured) else None
-    )
+    if not isinstance(measured, dict):
+        return None
+    try:
+        peak = float(measured.get("input_tp"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(peak) or peak <= -99.0:
+        return None
+    return BOOST_TARGET_PEAK_DBTP - peak
+
+
+def _audio_boost_filter(measurements: dict, out_index: int, amplify_db: float,
+                        *, boost: bool) -> str:
+    """Filtro ``volume`` de una pista: boost al límite + amplificado extra.
+
+    El amplificado se aplica siempre, aunque no haya medición de pico. Si no
+    hay nada que cambiar devuelve una cadena vacía para que la pista se pueda
+    copiar sin reencodear.
+    """
+    gain = float(amplify_db or 0.0)
+    if boost:
+        peak_gain = _peak_gain(measurements, out_index)
+        if peak_gain is not None:
+            gain += peak_gain
+    if abs(gain) < 0.005:
+        return ""
+    return f"volume={gain:.2f}dB"
 
 
 def _multiaudio_container(options: dict) -> str:
@@ -267,10 +334,37 @@ def build_tool_args(
                      "-frames:v", "1", "-q:v", "2", output_path])
         return args
 
+    if tool_id == "join":
+        clips = clips_from_settings(options)
+        errors = validate_clips(clips)
+        if errors:
+            raise ValueError(" ".join(errors))
+        if len(clips) < 2:
+            raise ValueError("Add at least two clips to join.")
+        # El join de Video tools es un fichero final, no una timeline del
+        # pipeline: se codifica con la misma calidad que el resto de tools.
+        graph = build_join_graph(
+            clips,
+            {"audio": "copy" if any(c.has_audio for c in clips) else "noaudio"},
+        )
+        args.extend(graph.inputs)
+        args.extend([
+            "-filter_complex", graph.filter_complex,
+            "-map", graph.video_label,
+        ])
+        if graph.has_audio:
+            args.extend(["-map", graph.audio_label])
+        args.extend(_VIDEO_ENCODE)
+        args.extend(["-pix_fmt", "yuv420p"])
+        if graph.has_audio:
+            args.extend(_AUDIO_ENCODE)
+        args.extend(_MP4_FLAGS)
+        args.append(output_path)
+        return args
+
     if tool_id == "multiaudio":
         entries = _audio_track_entries(options)
         container = _multiaudio_container(options)
-        normalize = bool(options.get("normalize"))
         measurements = options.get("measurements") or {}
         source_key = os.path.normcase(os.path.abspath(input_path))
         seen = set()
@@ -334,6 +428,20 @@ def build_tool_args(
             else (1 if has_audio else 0)
         )
         args.extend(["-map_metadata", "0", "-map_chapters", "0"])
+        # Las pistas que ya trae el vídeo también se pueden renombrar. Los
+        # títulos van por índice de salida (las originales van primero) y se
+        # aplican igual si la pista se copia que si se recodifica.
+        base_titles = options.get("base_titles")
+        if isinstance(base_titles, (list, tuple)):
+            for index, title in enumerate(base_titles[:base_tracks]):
+                title = str(title or "").strip()
+                if not title:
+                    continue
+                args.extend([f"-metadata:s:a:{index}", f"title={title}"])
+                if container == "mp4":
+                    args.extend([
+                        f"-metadata:s:a:{index}", f"handler_name={title}",
+                    ])
         for offset, entry in enumerate(entries):
             out_index = base_tracks + offset
             if entry["language"]:
@@ -352,48 +460,66 @@ def build_tool_args(
                     f"-metadata:s:a:{out_index}", f"handler_name={title}",
                 ])
         # Un filtro no se puede aplicar a una pista copiada: las añadidas se
-        # recodifican a AAC cuando se normaliza el volumen o se les pone
-        # desfase, y las que ya trae el vídeo también si se pide nivelar todo
-        # el fichero. Si no, copiadas.
-        if normalize and options.get("normalize_original"):
+        # recodifican a AAC cuando el boost o el amplificado cambian su nivel,
+        # y las que ya trae el vídeo también si se pide aplicarles lo mismo.
+        # Si no hay nada que cambiar, se copian.
+        boost = bool(options.get("boost"))
+        amplify = _amplify_db(options.get("amplify"))
+        if options.get("boost_original") and (
+            boost or abs(amplify) > 1e-9
+        ):
             for index in range(base_tracks):
+                filter_text = _audio_boost_filter(
+                    measurements, index, amplify, boost=True
+                )
+                if not filter_text:
+                    continue
                 args.extend([
                     f"-c:a:{index}", "aac",
                     f"-b:a:{index}", "192k",
                     f"-ar:{index}", "48000",
-                    f"-filter:a:{index}",
-                    _loudnorm_for(measurements, index),
+                    f"-filter:a:{index}", filter_text,
                 ])
         has_delay = any(abs(entry["delay"]) > 1e-9 for entry in entries)
-        if container == "mp4" or normalize or has_delay:
-            # Un dub en AC-3/DTS tampoco entra en MP4 sin reencodear; las
-            # pistas originales (normalmente AAC) sí se copian tal cual.
-            for offset, entry in enumerate(entries):
-                out_index = base_tracks + offset
+        for offset, entry in enumerate(entries):
+            out_index = base_tracks + offset
+            track_amplify = _amplify_db(
+                entry.get("amplify"),
+                f"The amplify of {os.path.basename(entry['path'])}",
+            )
+            filter_text = _audio_boost_filter(
+                measurements, out_index, amplify + track_amplify,
+                boost=boost,
+            )
+            # Un dub en AC-3/DTS tampoco entra en MP4 sin reencodear. En MKV
+            # solo se reencoda si hay algo que aplicar; si el pico ya estaba
+            # en el límite y no hay amplificado, se copia tal cual.
+            if container != "mp4" and not has_delay and not filter_text:
+                continue
+            args.extend([
+                f"-c:a:{out_index}", "aac",
+                f"-b:a:{out_index}", "192k",
+                f"-ar:{out_index}", "48000",
+            ])
+            # El desfase va como filtro, no como -itsoffset: con -c copy
+            # el muxer de MKV recoloca los timestamps negativos y el
+            # audio vuelve a ir tarde (comprobado con un episodio real).
+            filters = []
+            if entry["delay"] > 0:
+                filters.append(
+                    f"adelay={int(round(entry['delay'] * 1000))}:all=1"
+                )
+            elif entry["delay"] < 0:
+                filters.append(
+                    f"atrim=start={abs(entry['delay']):.3f},"
+                    f"asetpts=PTS-STARTPTS"
+                )
+            if filter_text:
+                filters.append(filter_text)
+            if filters:
                 args.extend([
-                    f"-c:a:{out_index}", "aac",
-                    f"-b:a:{out_index}", "192k",
-                    f"-ar:{out_index}", "48000",
+                    f"-filter:a:{out_index}", ",".join(filters),
                 ])
-                # El desfase va como filtro, no como -itsoffset: con -c copy
-                # el muxer de MKV recoloca los timestamps negativos y el
-                # audio vuelve a ir tarde (comprobado con un episodio real).
-                filters = []
-                if entry["delay"] > 0:
-                    filters.append(
-                        f"adelay={int(round(entry['delay'] * 1000))}:all=1"
-                    )
-                elif entry["delay"] < 0:
-                    filters.append(
-                        f"atrim=start={abs(entry['delay']):.3f},"
-                        f"asetpts=PTS-STARTPTS"
-                    )
-                if normalize:
-                    filters.append(_loudnorm_for(measurements, out_index))
-                if filters:
-                    args.extend([
-                        f"-filter:a:{out_index}", ",".join(filters),
-                    ])
         if container == "mp4":
             args.extend(_MP4_FLAGS)
         args.append(output_path)
@@ -625,7 +751,7 @@ def plan_tool(
     options = dict(options or {})
     stem = _source_stem(input_path)
     suffix = TOOL_SUFFIXES[tool_id]
-    normalize_sources: list[tuple[int, str, int]] = []
+    boost_sources: list[tuple[int, str, int]] = []
     delay_sources: list[tuple[int, str, int]] = []
     subtitle_streams: list[list[dict]] = []
     base_subtitle_count = 0
@@ -664,17 +790,17 @@ def plan_tool(
             # anota qué pista de qué doblaje hay que comparar con el vídeo.
             for index, entry in enumerate(entries):
                 delay_sources.append((index, entry["path"], entry["stream"]))
-        if options.get("normalize"):
+        if options.get("boost"):
             # El índice es el de la pista en la SALIDA: las que ya trae el
             # vídeo van delante, y el worker mide cada pista para rehacer el
-            # comando con su loudness medido. La última columna es la pista de
+            # comando con su pico medido. La última columna es la pista de
             # audio del fichero que hay que medir.
             base_count = len(audio_streams)
-            if options.get("normalize_original"):
+            if options.get("boost_original"):
                 for index in range(base_count):
-                    normalize_sources.append((index, input_path, index))
+                    boost_sources.append((index, input_path, index))
             for offset, entry in enumerate(entries):
-                normalize_sources.append(
+                boost_sources.append(
                     (base_count + offset, entry["path"], entry["stream"])
                 )
         output_path = _unique_file(
@@ -685,6 +811,17 @@ def plan_tool(
         output_path = _unique_dir(output_dir, stem, suffix)
         output_path = os.path.join(output_path, "part_%03d.mp4")
         is_directory = True
+    elif tool_id == "join":
+        clips = clips_from_settings(options)
+        errors = validate_clips(clips)
+        if errors:
+            raise ValueError(" ".join(errors))
+        if len(clips) < 2:
+            raise ValueError("Add at least two clips to join.")
+        duration = join_duration(clips)
+        has_audio = any(clip.has_audio for clip in clips)
+        output_path = _unique_file(output_dir, stem, suffix, ".mp4")
+        is_directory = False
     else:
         output_path = _unique_file(output_dir, stem, suffix, ".mp4")
         is_directory = False
@@ -714,6 +851,8 @@ def plan_tool(
         is_directory=is_directory,
         options=options,
         audio_track_count=len(audio_streams),
-        normalize_sources=normalize_sources,
+        subtitle_streams=subtitle_streams,
+        base_subtitle_count=base_subtitle_count,
+        boost_sources=boost_sources,
         delay_sources=delay_sources,
     )

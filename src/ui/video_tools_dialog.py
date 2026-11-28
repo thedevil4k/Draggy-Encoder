@@ -25,11 +25,13 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QTableWidget,
@@ -43,11 +45,16 @@ from src.ffmpeg.runner import (
     get_audio_streams,
     get_subtitle_streams,
     get_video_info,
-    measurement_is_usable,
     run_ffmpeg,
 )
 from src.processing.audio_sync import detect_delay
 from src.ui.audio_sync_dialog import AudioSyncDialog
+from src.ui.video_player import (
+    VideoPlayerPanel,
+    blur_image,
+    format_clock,
+    pixelate_image,
+)
 from src.processing.video_tools import (
     TOOL_DESCRIPTIONS,
     TOOL_LABELS,
@@ -61,7 +68,7 @@ from src.utils.helpers import parse_time_to_seconds
 
 
 def _execute_plan(ffmpeg_path, plan, abort_event, on_progress, on_stage):
-    """Mide el loudness si toca, ejecuta el plan y comprueba la salida.
+    """Mide el pico de audio si toca, ejecuta el plan y comprueba la salida.
 
     Devuelve ``(ruta_final, error)``; con éxito el error es una cadena vacía.
     Lo usan tanto el worker de un solo vídeo como el de lote, para que las dos
@@ -103,14 +110,14 @@ def _execute_plan(ffmpeg_path, plan, abort_event, on_progress, on_stage):
             )
         options["tracks"] = tracks
 
-    if plan.normalize_sources:
+    if plan.boost_sources:
         measurements = {}
-        total = len(plan.normalize_sources)
+        total = len(plan.boost_sources)
         for position, (out_index, path, stream_index) in enumerate(
-            plan.normalize_sources, start=1
+            plan.boost_sources, start=1
         ):
             on_stage(
-                f"Measuring loudness ({position}/{total}): "
+                f"Measuring peaks ({position}/{total}): "
                 f"{os.path.basename(path)}…"
             )
             measured = measure_loudness(
@@ -121,13 +128,14 @@ def _execute_plan(ffmpeg_path, plan, abort_event, on_progress, on_stage):
             )
             if abort_event.is_set():
                 return "", "Cancelled by user."
-            measurements[out_index] = (
-                measured if measurement_is_usable(measured) else None
-            )
+            # Se guarda tal cual: del JSON solo se usa input_tp (el pico real).
+            # Una pista sin pico medible simplemente no recibe ganancia de
+            # boost, pero conserva el amplificado que pida el usuario.
+            measurements[out_index] = measured
         options["measurements"] = measurements
         on_stage("Adding the tracks…")
 
-    if plan.delay_sources or plan.normalize_sources:
+    if plan.delay_sources or plan.boost_sources:
         args = build_tool_args(
             plan.tool_id,
             plan.input_path,
@@ -138,6 +146,8 @@ def _execute_plan(ffmpeg_path, plan, abort_event, on_progress, on_stage):
             width=plan.width,
             height=plan.height,
             audio_track_count=plan.audio_track_count,
+            subtitle_streams=plan.subtitle_streams,
+            base_subtitle_count=plan.base_subtitle_count,
         )
 
     ok = run_ffmpeg(
@@ -335,7 +345,8 @@ class BatchAudioWorker(QThread):
 class VideoToolsDialog(QDialog):
     """Pequeña suite de utilidades FFmpeg para el vídeo seleccionado."""
 
-    def __init__(self, ffmpeg_path, input_path, output_dir, parent=None):
+    def __init__(self, ffmpeg_path, input_path, output_dir, parent=None,
+                 base_titles=None):
         super().__init__(parent)
         self.ffmpeg_path = ffmpeg_path
         self.input_path = input_path
@@ -347,6 +358,12 @@ class VideoToolsDialog(QDialog):
         self._panels = {}
         # Ficheros cuyo audio se añade al vídeo actual (herramienta multiaudio).
         self._audio_tracks: list[dict] = []
+        # Pistas de audio que ya trae el vídeo, para poder renombrarlas.
+        self._base_audio_tracks: list[dict] = []
+        self._multi_base_edits: list[QLineEdit] = []
+        # Clips (path/start/end) de la herramienta Join videos. El editor de
+        # timeline reutilizado devuelve los Clip ya sondeados.
+        self._join_clips: list[dict] = []
         # Estado del modo lote: episodios elegidos, doblaje de cada uno y
         # carpeta única de doblajes (vacía = buscar en la carpeta de cada uno).
         self._batch_episodes: list[str] = []
@@ -357,11 +374,19 @@ class VideoToolsDialog(QDialog):
         self._duration = self._float_info("duration")
         self._width = int(self._float_info("width"))
         self._height = int(self._float_info("height"))
-        self._has_audio = bool(get_audio_streams(ffmpeg_path, input_path))
+        self._base_audio_tracks = get_audio_streams(ffmpeg_path, input_path)
+        self._has_audio = bool(self._base_audio_tracks)
+        # Nombres ya elegidos en los ajustes de importación. Se usan para
+        # rellenar la lista de pistas propias y, si hay alguno, la casilla
+        # "Rename the video's own tracks" se abre marcada al entrar aquí.
+        self._base_title_hints = [
+            str(title or "").strip()
+            for title in (base_titles if isinstance(base_titles, (list, tuple)) else [])
+        ]
 
         self.setWindowTitle("Video tools")
-        self.resize(880, 590)
-        self.setMinimumSize(760, 500)
+        self.resize(1120, 760)
+        self.setMinimumSize(900, 620)
         self._build_ui()
         self._apply_styles()
         self._on_tool_changed(0)
@@ -425,7 +450,24 @@ class VideoToolsDialog(QDialog):
         for tool_id in self._tool_ids:
             panel = self._build_tool_panel(tool_id)
             self._panels[tool_id] = panel
-            self.stack.addWidget(panel)
+            if tool_id == "multiaudio":
+                # Es el panel más alto (lista de pistas, ajustes por pista y
+                # nota). Con scroll sigue siendo usable en ventanas pequeñas
+                # en vez de recortar los controles de abajo.
+                scroll = QScrollArea()
+                scroll.setWidgetResizable(True)
+                scroll.setFrameShape(QFrame.Shape.NoFrame)
+                scroll.setHorizontalScrollBarPolicy(
+                    Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+                )
+                scroll.setStyleSheet(
+                    "QScrollArea { background: transparent; border: none; }"
+                )
+                scroll.viewport().setAutoFillBackground(False)
+                scroll.setWidget(panel)
+                self.stack.addWidget(scroll)
+            else:
+                self.stack.addWidget(panel)
         right.addWidget(self.stack, 1)
 
         output_row = QHBoxLayout()
@@ -486,14 +528,41 @@ class VideoToolsDialog(QDialog):
         form.setVerticalSpacing(10)
 
         if tool_id == "screenshot":
+            self.shot_player = VideoPlayerPanel(self)
+            self.shot_player.load(
+                self.input_path,
+                start=(
+                    1.0 if self._duration <= 0 or self._duration >= 1 else 0.0
+                ),
+                source_width=self._width,
+            )
+            self.shot_player.position_changed.connect(self._on_shot_position)
+            self.shot_player.player.playing_changed.connect(
+                self._on_shot_playing
+            )
+            form.addRow(self.shot_player)
+
             self.shot_time = QLineEdit(
                 "00:00:01" if self._duration <= 0 or self._duration >= 1 else "0"
             )
             self.shot_time.setPlaceholderText("HH:MM:SS, MM:SS or seconds")
+            self.shot_time.setToolTip(
+                "Play the video, pause on the frame you want and run the "
+                "tool; this field follows the paused position and can also "
+                "be typed by hand."
+            )
+            self.shot_time.editingFinished.connect(self._seek_shot_player)
             form.addRow("Frame at", self.shot_time)
             self.shot_format = QComboBox()
             self.shot_format.addItems(["PNG", "JPG"])
             form.addRow("Image format", self.shot_format)
+            note = QLabel(
+                "Play, pause at the exact frame and press Run tool. The "
+                "snapshot is taken at the position shown by the player."
+            )
+            note.setWordWrap(True)
+            note.setObjectName("toolHint")
+            form.addRow(note)
 
         elif tool_id == "pixelate":
             self.pixel_block = QSpinBox()
@@ -501,7 +570,22 @@ class VideoToolsDialog(QDialog):
             self.pixel_block.setSingleStep(4)
             self.pixel_block.setValue(16)
             self.pixel_block.setSuffix(" px")
+            self.pixel_player = VideoPlayerPanel(
+                self, compare=True, captions=("Original", "Pixelated")
+            )
+            self.pixel_player.set_transform(self._pixelated_frame)
+            self.pixel_block.valueChanged.connect(
+                lambda _value: self.pixel_player.refresh_result()
+            )
+            form.addRow(self.pixel_player)
             form.addRow("Block size", self.pixel_block)
+            note = QLabel(
+                "The left view is the original video; the right one applies "
+                "the selected block size while both play muted."
+            )
+            note.setWordWrap(True)
+            note.setObjectName("toolHint")
+            form.addRow(note)
 
         elif tool_id == "blur":
             self.blur_sigma = QDoubleSpinBox()
@@ -509,7 +593,22 @@ class VideoToolsDialog(QDialog):
             self.blur_sigma.setSingleStep(1.0)
             self.blur_sigma.setDecimals(1)
             self.blur_sigma.setValue(8.0)
+            self.blur_player = VideoPlayerPanel(
+                self, compare=True, captions=("Original", "Blurred")
+            )
+            self.blur_player.set_transform(self._blurred_frame)
+            self.blur_sigma.valueChanged.connect(
+                lambda _value: self.blur_player.refresh_result()
+            )
+            form.addRow(self.blur_player)
             form.addRow("Strength (sigma)", self.blur_sigma)
+            note = QLabel(
+                "Both views play muted: the left one is the source and the "
+                "right one shows the blur that Run tool will apply."
+            )
+            note.setWordWrap(True)
+            note.setObjectName("toolHint")
+            form.addRow(note)
 
         elif tool_id == "stabilize":
             note = QLabel(
@@ -592,10 +691,51 @@ class VideoToolsDialog(QDialog):
                 note.setStyleSheet("color: #f39c12;")
             form.addRow(note)
 
+        elif tool_id == "join":
+            self.join_list = QListWidget()
+            self.join_list.setObjectName("trackList")
+            self.join_list.setMinimumHeight(120)
+            self.join_list.setSelectionMode(
+                QAbstractItemView.SelectionMode.NoSelection
+            )
+            form.addRow(self.join_list)
+
+            join_buttons = QHBoxLayout()
+            join_buttons.setSpacing(8)
+            self.btn_join_clips = QPushButton("Choose clips…")
+            self.btn_join_clips.setToolTip(
+                "Opens the Join videos timeline: add the videos, drag them "
+                "into order and trim each one."
+            )
+            self.btn_join_clips.clicked.connect(self._choose_join_clips)
+            self.btn_join_clear = QPushButton("Clear")
+            self.btn_join_clear.clicked.connect(self._clear_join_clips)
+            join_buttons.addWidget(self.btn_join_clips)
+            join_buttons.addWidget(self.btn_join_clear)
+            join_buttons.addStretch(1)
+            form.addRow(join_buttons)
+
+            self.join_summary = QLabel(
+                "No clips selected. Choose at least two videos; the current "
+                "video is added as the first clip."
+            )
+            self.join_summary.setWordWrap(True)
+            self.join_summary.setObjectName("toolHint")
+            form.addRow(self.join_summary)
+
+            note = QLabel(
+                "The clips are re-encoded and joined in the order shown in "
+                "the timeline. Each one keeps its own trim; the result is a "
+                "single MP4 in the output folder."
+            )
+            note.setWordWrap(True)
+            note.setObjectName("toolHint")
+            form.addRow(note)
+
         elif tool_id == "multiaudio":
             self.multi_container = QComboBox()
             self.multi_container.addItem(
-                "MKV (tracks copied; added ones re-encoded if normalised)", "mkv"
+                "MKV (copy; boost re-encodes)", "mkv"
             )
             self.multi_container.addItem("MP4 (extra tracks re-encoded to AAC)", "mp4")
             form.addRow("Output format", self.multi_container)
@@ -614,33 +754,43 @@ class VideoToolsDialog(QDialog):
                 self.multi_language.addItem(label, code)
             form.addRow("Language of new tracks", self.multi_language)
 
-            self.multi_normalize = QComboBox()
-            self.multi_normalize.addItem("Copy the added tracks as they are", False)
-            self.multi_normalize.addItem(
-                "Normalise loudness (EBU R128, −16 LUFS)", True
+            boost_row = QHBoxLayout()
+            boost_row.setSpacing(10)
+            self.multi_boost = QCheckBox(
+                "Audio boost (clipping limit)"
             )
-            self.multi_normalize.setToolTip(
-                "Same EBU R128 loudnorm as the main render's Audio Boost, applied "
-                "to the added tracks only. The level is measured on each added "
-                "file, so no dB value has to be worked out by hand."
+            self.multi_boost.setChecked(True)
+            self.multi_boost.setToolTip(
+                "Measures each audio track and raises it so its loudest peak "
+                "sits at -0.1 dBTP, just below where clipping starts. Each "
+                "added track is measured on its own."
             )
-            form.addRow("Volume of added tracks", self.multi_normalize)
+            boost_row.addWidget(self.multi_boost)
+            boost_row.addWidget(QLabel("Amplify all"))
+            self.multi_amplify = QDoubleSpinBox()
+            self.multi_amplify.setRange(-24.0, 24.0)
+            self.multi_amplify.setSingleStep(0.5)
+            self.multi_amplify.setDecimals(1)
+            self.multi_amplify.setValue(0.0)
+            self.multi_amplify.setSuffix(" dB")
+            self.multi_amplify.setToolTip(
+                "Extra gain added to every added track after the boost. "
+                "Positive values can push peaks into clipping; use the "
+                "per-track value to amplify only one track."
+            )
+            boost_row.addWidget(self.multi_amplify)
+            boost_row.addStretch(1)
+            form.addRow(boost_row)
 
-            self.multi_normalize_original = QCheckBox(
-                "Also normalise the video's own tracks"
+            self.multi_boost_original = QCheckBox(
+                "Also apply to the video's own tracks"
             )
-            self.multi_normalize_original.setEnabled(False)
-            self.multi_normalize_original.setToolTip(
-                "Levels every audio track of the file to the same target, so "
-                "switching language keeps the same volume. The video's own "
-                "tracks are re-encoded to AAC; the picture is still copied."
+            self.multi_boost_original.setToolTip(
+                "Processes the audio tracks already in the video with the same "
+                "boost and global amplify. They are re-encoded to AAC; the "
+                "picture is still copied."
             )
-            self.multi_normalize.currentIndexChanged.connect(
-                lambda _index: self.multi_normalize_original.setEnabled(
-                    bool(self.multi_normalize.currentData())
-                )
-            )
-            form.addRow(self.multi_normalize_original)
+            form.addRow(self.multi_boost_original)
 
             self.multi_batch = QCheckBox(
                 "Batch: merge a whole folder or several episodes"
@@ -657,6 +807,50 @@ class VideoToolsDialog(QDialog):
             single_box.setContentsMargins(0, 0, 0, 0)
             single_box.setSpacing(8)
 
+            # Nombres de las pistas que ya trae el vídeo. La casilla despliega
+            # una línea por pista; los campos vacíos conservan el título actual.
+            self.multi_rename_base = QCheckBox(
+                "Rename the video's own tracks"
+            )
+            self.multi_rename_base.setToolTip(
+                "Give a name to the audio tracks already in the video. The "
+                "names are written to the result; leave a field empty to keep "
+                "the original title."
+            )
+            self.multi_rename_base.setVisible(bool(self._base_audio_tracks))
+            self.multi_rename_base.toggled.connect(self._toggle_base_names)
+            single_box.addWidget(self.multi_rename_base)
+
+            self.multi_base_names = QWidget()
+            base_names = QFormLayout(self.multi_base_names)
+            base_names.setContentsMargins(0, 0, 0, 0)
+            base_names.setSpacing(4)
+            # Etiqueta encima del campo: la lista cabe a lo ancho incluso con
+            # nombres de pista largos; el scroll vertical se encarga del alto.
+            base_names.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+            for position, stream in enumerate(self._base_audio_tracks):
+                label = f"Track {position + 1}"
+                detail = self._stream_detail(stream)
+                if detail:
+                    label += f" — {detail}"
+                hint = (
+                    self._base_title_hints[position]
+                    if position < len(self._base_title_hints) else ""
+                )
+                edit = QLineEdit(
+                    hint or str(stream.get("title") or "").strip()
+                )
+                edit.setPlaceholderText("Keep original")
+                edit.setMaxLength(200)
+                base_names.addRow(label, edit)
+                self._multi_base_edits.append(edit)
+            self.multi_base_names.setVisible(False)
+            single_box.addWidget(self.multi_base_names)
+            if any(self._base_title_hints) and self._base_audio_tracks:
+                # El usuario ya las había renombrado al importar: al añadir
+                # audio se conservan y se pueden retocar, no se empieza de cero.
+                self.multi_rename_base.setChecked(True)
+
             self.multi_tracks = QListWidget()
             self.multi_tracks.setObjectName("trackList")
             self.multi_tracks.setMinimumHeight(88)
@@ -666,16 +860,24 @@ class VideoToolsDialog(QDialog):
             track_buttons.setSpacing(8)
             self.btn_add_audio = QPushButton("Add dubbed episode…")
             self.btn_add_audio.clicked.connect(self._add_audio_files)
+            self.btn_rename_track = QPushButton("Rename…")
+            self.btn_rename_track.setToolTip(
+                "Changes the name players show for the selected track. It is "
+                "saved as the track title (and the MP4 handler name)."
+            )
+            self.btn_rename_track.clicked.connect(self._rename_audio_track)
+            self.btn_rename_track.setEnabled(False)
             self.btn_remove_audio = QPushButton("Remove selected")
             self.btn_remove_audio.clicked.connect(self._remove_audio_file)
             track_buttons.addWidget(self.btn_add_audio)
+            track_buttons.addWidget(self.btn_rename_track)
             track_buttons.addWidget(self.btn_remove_audio)
             track_buttons.addStretch(1)
             single_box.addLayout(track_buttons)
 
             stream_row = QHBoxLayout()
             stream_row.setSpacing(8)
-            stream_row.addWidget(QLabel("Audio track of the added file"))
+            stream_row.addWidget(QLabel("Audio track"))
             self.multi_stream = QComboBox()
             self.multi_stream.setToolTip(
                 "Which audio track of the added file is copied, for rips with "
@@ -688,7 +890,7 @@ class VideoToolsDialog(QDialog):
 
             delay_row = QHBoxLayout()
             delay_row.setSpacing(8)
-            delay_row.addWidget(QLabel("Delay of the selected track"))
+            delay_row.addWidget(QLabel("Delay"))
             self.multi_delay = QDoubleSpinBox()
             self.multi_delay.setRange(-30.0, 30.0)
             self.multi_delay.setSingleStep(0.05)
@@ -719,23 +921,41 @@ class VideoToolsDialog(QDialog):
             delay_row.addStretch(1)
             single_box.addLayout(delay_row)
 
+            amplify_row = QHBoxLayout()
+            amplify_row.setSpacing(8)
+            amplify_row.addWidget(QLabel("Extra amplify"))
+            self.multi_track_amplify = QDoubleSpinBox()
+            self.multi_track_amplify.setRange(-24.0, 24.0)
+            self.multi_track_amplify.setSingleStep(0.5)
+            self.multi_track_amplify.setDecimals(1)
+            self.multi_track_amplify.setValue(0.0)
+            self.multi_track_amplify.setSuffix(" dB")
+            self.multi_track_amplify.setToolTip(
+                "Extra gain added only to the selected added track, on top of "
+                "the global Amplify. Positive values can clip the loudest "
+                "peaks."
+            )
+            amplify_row.addWidget(self.multi_track_amplify)
+            amplify_row.addStretch(1)
+            single_box.addLayout(amplify_row)
+
             self.multi_tracks.currentRowChanged.connect(self._load_track_details)
             self.multi_stream.currentIndexChanged.connect(self._store_track_stream)
             self.multi_delay.valueChanged.connect(self._store_track_delay)
+            self.multi_track_amplify.valueChanged.connect(
+                self._store_track_amplify
+            )
             self.multi_delay.setEnabled(False)
+            self.multi_track_amplify.setEnabled(False)
             self.btn_detect_delay.setEnabled(False)
             self.btn_sync_editor.setEnabled(False)
 
             note = QLabel(
                 "Pick the other episode as it is: its first audio track is taken "
-                "directly, with no need to extract or convert anything. The video "
-                "and the tracks it already has are copied without re-encoding, so "
-                "use the same episode so the tracks stay in sync. With loudness "
-                "normalisation each added file is measured first and only those "
-                "tracks are re-encoded, all the dubs landing on the same target "
-                "(-16 LUFS, -1.5 dBTP) instead of the raw level of each rip. "
-                "Tick the box to level the video's own tracks too, so switching "
-                "language does not change the volume."
+                "directly, with no need to extract or convert anything. Audio "
+                "boost raises each track's peak to just below clipping; Amplify "
+                "adds extra gain, globally or only to the selected track. Tick the "
+                "box to apply both to the video's own tracks too."
             )
             note.setWordWrap(True)
             note.setObjectName("toolHint")
@@ -897,7 +1117,66 @@ class VideoToolsDialog(QDialog):
         self.description.setText(TOOL_DESCRIPTIONS[tool_id])
         self.status.setText("Ready")
         self.progress.setValue(0)
+        # Solo se mantiene abierto el decodificador de la herramienta
+        # visible: cuatro QMediaPlayer sobre el mismo MKV (screenshot,
+        # pixelate, blur y el editor de sincronía) agotaban recursos y
+        # acababan tumbando la reproducción.
+        panels = self._video_panels()
+        for other_id, panel in panels.items():
+            if other_id != tool_id:
+                panel.unload()
+            else:
+                panel.pause()
+        current = panels.get(tool_id)
+        if current is not None and not current.player.has_source():
+            current.load(self.input_path, source_width=self._width)
         self._update_run_label()
+
+    def _video_panels(self) -> dict:
+        """Paneles con reproductor, indexados por id de herramienta."""
+        panels = {}
+        for name, tool_id in (
+            ("shot_player", "screenshot"),
+            ("pixel_player", "pixelate"),
+            ("blur_player", "blur"),
+        ):
+            panel = getattr(self, name, None)
+            if panel is not None:
+                panels[tool_id] = panel
+        return panels
+
+    def _pixelated_frame(self, image):
+        scale = image.width() / max(1, self._width)
+        block = max(1, int(round(self.pixel_block.value() * scale)))
+        return pixelate_image(image, block)
+
+    def _blurred_frame(self, image):
+        scale = image.width() / max(1, self._width)
+        radius = max(0.3, float(self.blur_sigma.value()) * scale)
+        return blur_image(image, radius)
+
+    def _on_shot_position(self, seconds: float) -> None:
+        field = getattr(self, "shot_time", None)
+        if field is None:
+            return
+        if not self.shot_player.player.is_playing():
+            field.setText(format_clock(seconds, True))
+
+    def _on_shot_playing(self, playing: bool) -> None:
+        if not playing:
+            self._on_shot_position(self.shot_player.current_position())
+
+    def _seek_shot_player(self) -> None:
+        text = self.shot_time.text().strip()
+        try:
+            stamp = parse_time_to_seconds(text) if text else 0.0
+        except (TypeError, ValueError):
+            return
+        self.shot_player.seek(max(0.0, float(stamp)))
+
+    def _stop_video_players(self) -> None:
+        for panel in self._video_panels().values():
+            panel.close_player()
 
     def _update_run_label(self) -> None:
         # Etiqueta del botón: "Run batch" solo con el lote activo en audio.
@@ -921,6 +1200,54 @@ class VideoToolsDialog(QDialog):
     def _current_tool_id(self) -> str:
         row = max(0, self.tool_list.currentRow())
         return self._tool_ids[row]
+
+    def _choose_join_clips(self) -> None:
+        """Abre el editor de timeline y guarda los clips resultantes."""
+        try:
+            from src.ui.join_dialog import JoinDialog
+
+            paths = [self.input_path] if os.path.isfile(self.input_path) else []
+            dialog = JoinDialog(self.ffmpeg_path, self, paths=paths)
+            if not dialog.exec():
+                return
+            self._join_clips = [
+                clip.to_payload() for clip in dialog.result_clips()
+            ]
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Join videos",
+                f"Could not open the Join videos timeline:\n{exc}",
+            )
+            return
+        self._refresh_join_list()
+
+    def _clear_join_clips(self) -> None:
+        self._join_clips = []
+        self._refresh_join_list()
+        self.status.setText("Ready")
+
+    def _refresh_join_list(self) -> None:
+        self.join_list.clear()
+        total = 0.0
+        for index, clip in enumerate(self._join_clips, start=1):
+            start = float(clip.get("start") or 0.0)
+            end = float(clip.get("end") or 0.0)
+            total += max(0.0, end - start)
+            self.join_list.addItem(
+                f"{index}. {os.path.basename(clip.get('path') or '')}"
+                f"   ·   trim {start:.3f} → {end:.3f} s"
+            )
+        if not self._join_clips:
+            self.join_summary.setText(
+                "No clips selected. Choose at least two videos; the current "
+                "video is added as the first clip."
+            )
+            return
+        self.join_summary.setText(
+            f"{len(self._join_clips)} clip(s) · {total:.1f}s total · "
+            f"joined in the order shown."
+        )
+        self.status.setText(f"{len(self._join_clips)} clip(s) ready to join.")
 
     def _add_audio_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
@@ -963,6 +1290,7 @@ class VideoToolsDialog(QDialog):
                 "language": code,
                 "title": self.multi_language.currentText() if code else "",
                 "delay": 0.0,
+                "amplify": 0.0,
                 "detail": self._stream_detail(streams[0]),
                 "lang_label": label,
             }
@@ -991,6 +1319,35 @@ class VideoToolsDialog(QDialog):
         self._load_track_details(self.multi_tracks.currentRow())
         self.status.setText(f"{len(self._audio_tracks)} audio track(s) to add.")
 
+    def _rename_audio_track(self) -> None:
+        row = self.multi_tracks.currentRow()
+        if row < 0 or row >= len(self._audio_tracks):
+            return
+        track = self._audio_tracks[row]
+        current = (
+            str(track.get("title") or "")
+            or str(track.get("lang_label") or "")
+            or os.path.splitext(os.path.basename(track["path"]))[0]
+        )
+        name, accepted = QInputDialog.getText(
+            self,
+            "Rename audio track",
+            "Name shown by the player:",
+            text=current,
+        )
+        if not accepted:
+            return
+        # Sin nombre propio se vuelve a la etiqueta de idioma; si tampoco la
+        # hay, el constructor del comando usa el nombre del fichero.
+        track["title"] = name.strip() or str(track.get("lang_label") or "")
+        item = self.multi_tracks.item(row)
+        if item is not None:
+            item.setText(self._track_text(track))
+        if track["title"]:
+            self.status.setText(f"Track name set to {track['title']}.")
+        else:
+            self.status.setText("Track name cleared; the file name is used.")
+
     # ------------------------------------------------- track stream / delay
     def _stream_detail(self, stream: dict) -> str:
         stream = stream or {}
@@ -1007,7 +1364,12 @@ class VideoToolsDialog(QDialog):
         parts = [os.path.basename(track["path"])]
         if track.get("detail"):
             parts.append(str(track["detail"]))
-        if track.get("lang_label"):
+        # El nombre visible es el title que acaba en el contenedor; hasta que
+        # no se renombra coincide con la etiqueta de idioma.
+        name = str(track.get("title") or "").strip()
+        if name:
+            parts.append(name)
+        elif track.get("lang_label"):
             parts.append(str(track["lang_label"]))
         subtitles = track.get("subtitles") or []
         if subtitles:
@@ -1018,7 +1380,15 @@ class VideoToolsDialog(QDialog):
         delay = float(track.get("delay") or 0.0)
         if abs(delay) > 1e-9:
             parts.append(f"{delay:+.2f} s")
+        amplify = float(track.get("amplify") or 0.0)
+        if abs(amplify) > 1e-9:
+            parts.append(f"amp {amplify:+.1f} dB")
         return "  ·  ".join(parts)
+
+    def _toggle_base_names(self, checked: bool) -> None:
+        self.multi_base_names.setVisible(
+            bool(checked) and bool(self._base_audio_tracks)
+        )
 
     def _load_track_details(self, row: int) -> None:
         valid = 0 <= row < len(self._audio_tracks)
@@ -1047,12 +1417,18 @@ class VideoToolsDialog(QDialog):
                 float(self._audio_tracks[row].get("delay") or 0.0)
                 if valid else 0.0
             )
+            self.multi_track_amplify.setValue(
+                float(self._audio_tracks[row].get("amplify") or 0.0)
+                if valid else 0.0
+            )
         finally:
             self._loading_delay = False
         self.multi_stream.setEnabled(valid and len(streams) > 1)
         self.multi_delay.setEnabled(valid)
+        self.multi_track_amplify.setEnabled(valid)
         self.btn_detect_delay.setEnabled(valid)
         self.btn_sync_editor.setEnabled(valid and self._has_audio)
+        self.btn_rename_track.setEnabled(valid)
 
     def _store_track_stream(self, position: int) -> None:
         if self._loading_delay:
@@ -1086,6 +1462,17 @@ class VideoToolsDialog(QDialog):
         if item is not None:
             item.setText(self._track_text(self._audio_tracks[row]))
 
+    def _store_track_amplify(self, value: float) -> None:
+        if self._loading_delay:
+            return
+        row = self.multi_tracks.currentRow()
+        if row < 0 or row >= len(self._audio_tracks):
+            return
+        self._audio_tracks[row]["amplify"] = float(value)
+        item = self.multi_tracks.item(row)
+        if item is not None:
+            item.setText(self._track_text(self._audio_tracks[row]))
+
     def _open_sync_editor(self) -> None:
         """Abre el editor de formas de onda de la pista seleccionada."""
         row = self.multi_tracks.currentRow()
@@ -1112,9 +1499,14 @@ class VideoToolsDialog(QDialog):
             dub_label=os.path.basename(track["path"]),
             parent=self,
         )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        result = dialog.exec()
+        delay = float(dialog.delay())
+        # El diálogo es hijo de esta ventana y seguiría vivo (con su
+        # QMediaPlayer) tras cerrarlo; se libera al volver al bucle de eventos.
+        dialog.deleteLater()
+        if result != QDialog.DialogCode.Accepted:
             return
-        track["delay"] = float(dialog.delay())
+        track["delay"] = delay
         item = self.multi_tracks.item(row)
         if item is not None:
             item.setText(self._track_text(track))
@@ -1315,24 +1707,31 @@ class VideoToolsDialog(QDialog):
             return {"parts": self.split_parts.value()}
         if tool_id == "volume":
             return {"db": self.volume_db.value()}
+        if tool_id == "join":
+            if len(self._join_clips) < 2:
+                raise ValueError("Add at least two clips to join.")
+            return {"join_clips": [dict(clip) for clip in self._join_clips]}
         if tool_id == "multiaudio":
             if not self._audio_tracks and not self.multi_batch.isChecked():
                 raise ValueError("Add at least one audio file first.")
-            return {
+            options = {
                 **self._multi_base_options(),
                 "tracks": [dict(track) for track in self._audio_tracks],
             }
+            if self.multi_rename_base.isChecked() and not self.multi_batch.isChecked():
+                options["base_titles"] = [
+                    edit.text().strip() for edit in self._multi_base_edits
+                ]
+            return options
         return {}
 
     def _multi_base_options(self) -> dict:
         """Ajustes compartidos por todos los episodios del lote."""
-        normalize = bool(self.multi_normalize.currentData())
         return {
             "container": self.multi_container.currentData() or "mkv",
-            "normalize": normalize,
-            "normalize_original": (
-                normalize and self.multi_normalize_original.isChecked()
-            ),
+            "boost": bool(self.multi_boost.isChecked()),
+            "amplify": float(self.multi_amplify.value()),
+            "boost_original": bool(self.multi_boost_original.isChecked()),
             "auto_delay": bool(
                 self.multi_batch.isChecked()
                 and self.batch_auto_delay.isChecked()
@@ -1351,9 +1750,13 @@ class VideoToolsDialog(QDialog):
                 0.0 if self.batch_auto_delay.isChecked()
                 else float(self.batch_delay.value())
             ),
+            "amplify": 0.0,
         }
 
     def _set_running(self, running: bool) -> None:
+        if running:
+            for panel in self._video_panels().values():
+                panel.pause()
         self.tool_list.setEnabled(not running)
         self.output_edit.setEnabled(not running)
         self.btn_run.setEnabled(not running)
@@ -1363,10 +1766,20 @@ class VideoToolsDialog(QDialog):
             "multi_tracks",
             "multi_container",
             "multi_language",
-            "multi_normalize",
-            "multi_normalize_original",
+            "multi_boost",
+            "multi_amplify",
+            "multi_boost_original",
+            "multi_rename_base",
+            "multi_base_names",
             "btn_add_audio",
+            "btn_rename_track",
             "btn_remove_audio",
+            "join_list",
+            "btn_join_clips",
+            "btn_join_clear",
+            "shot_player",
+            "pixel_player",
+            "blur_player",
             "multi_batch",
             "btn_batch_episodes",
             "btn_batch_folder",
@@ -1376,6 +1789,7 @@ class VideoToolsDialog(QDialog):
             "batch_delay",
             "batch_auto_delay",
             "multi_delay",
+            "multi_track_amplify",
             "multi_stream",
             "btn_detect_delay",
             "btn_sync_editor",
@@ -1383,12 +1797,6 @@ class VideoToolsDialog(QDialog):
             widget = getattr(self, name, None)
             if widget is not None:
                 widget.setEnabled(not running)
-        # El check de nivelar las pistas originales solo tiene sentido con la
-        # normalización activa, también al volver del render.
-        if getattr(self, "multi_normalize_original", None) is not None:
-            self.multi_normalize_original.setEnabled(
-                not running and bool(self.multi_normalize.currentData())
-            )
         if not running:
             # El desfase vuelve a depender de la pista seleccionada y de si el
             # lote lo detecta solo, no de que el render haya terminado.
@@ -1405,6 +1813,13 @@ class VideoToolsDialog(QDialog):
         if not self.output_edit.text().strip():
             QMessageBox.warning(self, "Video tools", "Choose an output folder.")
             return
+        if self._current_tool_id() == "screenshot":
+            # La captura es del frame que se está viendo: si el usuario no
+            # pulsó Pause, se para aquí y se usa esa posición exacta.
+            self.shot_player.pause()
+            self.shot_time.setText(
+                format_clock(self.shot_player.current_position(), True)
+            )
         if self._current_tool_id() == "multiaudio" and self.multi_batch.isChecked():
             self._run_batch()
             return
@@ -1512,6 +1927,10 @@ class VideoToolsDialog(QDialog):
         if message != "Cancelled by user.":
             QMessageBox.warning(self, "Video tools", message)
 
+    def reject(self) -> None:  # noqa: D401 (API de Qt)
+        self._stop_video_players()
+        super().reject()
+
     def closeEvent(self, event) -> None:  # noqa: N802 (API de Qt)
         if self.worker is not None:
             event.ignore()
@@ -1521,6 +1940,7 @@ class VideoToolsDialog(QDialog):
             event.ignore()
             self.status.setText("Wait for the delay detection to finish.")
             return
+        self._stop_video_players()
         super().closeEvent(event)
 
 

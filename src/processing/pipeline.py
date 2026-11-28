@@ -23,6 +23,7 @@ from src.ffmpeg.loudnorm import measure_loudness, measure_loudness_all_tracks
 from src.ffmpeg.runner import (
     KEEP_ALL_AUDIO,
     _parse_time_to_seconds,
+    audio_title_args,
     build_args,
     build_join_args,
     build_boost_filter,
@@ -2692,10 +2693,20 @@ def _gpu_memory_info():
     requisito para renderizar.
     """
     try:
+        extra = {}
+        if os.name == "nt":
+            # Sin esto, el chequeo de VRAM abre una consola delante del usuario.
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = subprocess.SW_HIDE
+            extra = {
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                "startupinfo": startupinfo,
+            }
         result = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.total,memory.free",
              "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=10, **extra,
         )
         if result.returncode != 0:
             return None, None
@@ -3426,6 +3437,7 @@ def _mux_audio(ffmpeg_path, input_path, output_path, audio_codec="copy",
                     settings,
                 )
             )
+        cmd.extend(audio_title_args(settings))
         cmd.extend(["-shortest", "-y", tmp_out])
         mux_kwargs = {
             "stdout": subprocess.DEVNULL,

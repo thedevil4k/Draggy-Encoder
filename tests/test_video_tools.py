@@ -127,6 +127,38 @@ def test_multiaudio_maps_every_track_and_tags_the_new_one():
     assert args[-1] == "out.mkv"
 
 
+def test_multiaudio_renames_the_video_own_tracks():
+    args = _args(
+        "multiaudio",
+        output="out.mkv",
+        options={
+            "tracks": [{"path": "es.mkv", "language": "spa"}],
+            "base_titles": ["Original", "Commentary"],
+        },
+        has_audio=True,
+        audio_track_count=2,
+    )
+    assert args[args.index("title=Original") - 1] == "-metadata:s:a:0"
+    assert args[args.index("title=Commentary") - 1] == "-metadata:s:a:1"
+    assert "-metadata:s:a:2" in args  # la añadida sigue llevando su título
+
+
+def test_multiaudio_mp4_writes_own_track_handler_names():
+    args = _args(
+        "multiaudio",
+        output="out.mp4",
+        options={
+            "container": "mp4",
+            "tracks": [{"path": "es.mkv", "language": "spa"}],
+            "base_titles": ["Original"],
+        },
+        has_audio=True,
+        audio_track_count=1,
+    )
+    assert args[args.index("title=Original") - 1] == "-metadata:s:a:0"
+    assert args[args.index("handler_name=Original") - 1] == "-metadata:s:a:0"
+
+
 def test_multiaudio_mp4_reencodes_only_the_added_track():
     args = _args(
         "multiaudio",
@@ -180,15 +212,12 @@ def test_plan_multiaudio_uses_mkv_and_checks_added_files(tmp_path, monkeypatch):
         )
 
 
-def test_multiaudio_normalize_reencodes_only_the_added_tracks():
+def test_multiaudio_boost_reencodes_the_added_track_to_the_peak_limit():
     args = _args(
         "multiaudio",
         output="out.mkv",
-        options={"normalize": True,
-                 "measurements": {2: {"input_i": "-27.0", "input_tp": "-3.0",
-                                      "input_lra": "7.0",
-                                      "input_thresh": "-37.0",
-                                      "target_offset": "0.0"}},
+        options={"boost": True,
+                 "measurements": {2: {"input_tp": "-3.0"}},
                  "tracks": [{"path": "es.mkv", "language": "spa"}]},
         has_audio=True,
         audio_track_count=2,
@@ -196,55 +225,90 @@ def test_multiaudio_normalize_reencodes_only_the_added_tracks():
     assert args[args.index("-c:a:2") + 1] == "aac"
     assert args[args.index("-ar:2") + 1] == "48000"
     filter_text = args[args.index("-filter:a:2") + 1]
-    assert "loudnorm=" in filter_text
-    assert "measured_I=-27.0000" in filter_text
-    assert "linear=true" in filter_text
+    # Objetivo -0.1 dBTP menos el pico medido (-3.0) = +2.9 dB.
+    assert filter_text == "volume=2.90dB"
+    assert "loudnorm" not in filter_text
     assert "-c:a:0" not in args and "-c:a:1" not in args
     assert "copy" in args
     assert "+faststart" not in args
 
 
-def test_multiaudio_normalize_can_also_level_the_original_tracks():
+def test_multiaudio_boost_can_also_process_the_original_tracks():
     args = _args(
         "multiaudio",
         output="out.mkv",
-        options={"normalize": True, "normalize_original": True,
-                 "measurements": {0: {"input_i": "-24.0", "input_tp": "-2.0",
-                                      "input_lra": "9.0",
-                                      "input_thresh": "-34.0",
-                                      "target_offset": "0.0"}},
+        options={"boost": True, "boost_original": True,
+                 "measurements": {
+                     0: {"input_tp": "-2.0"},
+                     1: {"input_tp": "-4.5"},
+                 },
                  "tracks": [{"path": "es.mkv", "language": "spa"}]},
         has_audio=True,
         audio_track_count=1,
     )
     assert args[args.index("-c:a:0") + 1] == "aac"
     assert args[args.index("-ar:0") + 1] == "48000"
-    assert "measured_I=-24.0000" in args[args.index("-filter:a:0") + 1]
-    # La añadida sigue normalizándose a su vez y con su propia medición.
+    assert args[args.index("-filter:a:0") + 1] == "volume=1.90dB"
+    # La añadida se mide por separado y recibe su propia ganancia.
     assert args[args.index("-c:a:1") + 1] == "aac"
-    assert "loudnorm=" in args[args.index("-filter:a:1") + 1]
+    assert args[args.index("-filter:a:1") + 1] == "volume=4.40dB"
 
 
-def test_multiaudio_normalize_without_measurement_uses_one_pass():
+def test_multiaudio_boost_without_measurement_applies_only_the_amplify():
     args = _args(
         "multiaudio",
-        options={"normalize": True, "tracks": [{"path": "es.mkv"}]},
+        options={"boost": True, "amplify": 2.0,
+                 "tracks": [{"path": "es.mkv"}]},
         has_audio=True,
     )
-    assert args[args.index("-filter:a:1") + 1] == "loudnorm=I=-16:TP=-1.5:LRA=11"
+    assert args[args.index("-filter:a:1") + 1] == "volume=2.00dB"
 
 
-def test_multiaudio_without_normalize_keeps_every_track_copied():
+def test_multiaudio_per_track_amplify_is_added_to_the_global_one():
     args = _args(
         "multiaudio",
-        options={"normalize": False, "tracks": [{"path": "es.mkv"}]},
+        options={"boost": True, "amplify": 1.0,
+                 "measurements": {1: {"input_tp": "-1.1"}},
+                 "tracks": [{"path": "es.mkv", "amplify": 0.5}]},
+        has_audio=True,
+    )
+    # Boost 1.0 dB + global 1.0 dB + extra de la pista 0.5 dB = 2.5 dB.
+    assert args[args.index("-filter:a:1") + 1] == "volume=2.50dB"
+
+
+def test_multiaudio_amplify_without_boost_reaches_the_original_tracks():
+    args = _args(
+        "multiaudio",
+        output="out.mkv",
+        options={"boost": False, "amplify": 2.0, "boost_original": True,
+                 "tracks": [{"path": "es.mkv"}]},
+        has_audio=True,
+        audio_track_count=1,
+    )
+    assert args[args.index("-filter:a:0") + 1] == "volume=2.00dB"
+    assert args[args.index("-filter:a:1") + 1] == "volume=2.00dB"
+
+
+def test_multiaudio_without_boost_keeps_every_track_copied():
+    args = _args(
+        "multiaudio",
+        options={"boost": False, "tracks": [{"path": "es.mkv"}]},
         has_audio=True,
     )
     assert not any(arg.startswith("-filter:") for arg in args)
     assert not any(arg.startswith("-c:a:") for arg in args)
 
 
-def test_plan_multiaudio_normalize_lists_each_added_track(
+def test_multiaudio_rejects_amplify_outside_the_allowed_range():
+    with pytest.raises(ValueError, match="between -24 and 24"):
+        _args(
+            "multiaudio",
+            options={"tracks": [{"path": "es.mkv", "amplify": 25}]},
+            has_audio=True,
+        )
+
+
+def test_plan_multiaudio_boost_lists_each_track_to_measure(
     tmp_path, monkeypatch
 ):
     source = tmp_path / "ep.mp4"
@@ -258,20 +322,26 @@ def test_plan_multiaudio_normalize_lists_each_added_track(
 
     plan = video_tools.plan_tool(
         "ffmpeg", "multiaudio", str(source), str(tmp_path),
-        {"tracks": [{"path": str(extra)}], "normalize": True},
+        {"tracks": [{"path": str(extra)}], "boost": True},
     )
     # Una pista original delante: el índice de salida de la añadida es 1.
-    assert plan.normalize_sources == [(1, str(extra), 0)]
-    assert plan.options["normalize"] is True
+    assert plan.boost_sources == [(1, str(extra), 0)]
+    assert plan.options["boost"] is True
     assert plan.audio_track_count == 1
 
     plan = video_tools.plan_tool(
         "ffmpeg", "multiaudio", str(source), str(tmp_path),
-        {"tracks": [{"path": str(extra)}], "normalize": True,
-         "normalize_original": True},
+        {"tracks": [{"path": str(extra)}], "boost": True,
+         "boost_original": True},
     )
     # También se mide la pista propia del vídeo, que en la salida es la 0.
-    assert plan.normalize_sources == [(0, str(source), 0), (1, str(extra), 0)]
+    assert plan.boost_sources == [(0, str(source), 0), (1, str(extra), 0)]
+
+    plan = video_tools.plan_tool(
+        "ffmpeg", "multiaudio", str(source), str(tmp_path),
+        {"tracks": [{"path": str(extra)}], "boost": False},
+    )
+    assert plan.boost_sources == []
 
 
 def test_multiaudio_advances_the_dub_with_a_trim_filter():

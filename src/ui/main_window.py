@@ -1176,12 +1176,6 @@ class MainWindow(QMainWindow):
         self.btn_compress.clicked.connect(self._compress)
         self.btn_preview = QPushButton("Preview")
         self.btn_preview.clicked.connect(self._preview)
-        self.btn_join = QPushButton("Join videos…")
-        self.btn_join.setToolTip(
-            "Import several videos, drag them into order and trim each one;\n"
-            "the joined timeline goes through the same AI/encode pipeline."
-        )
-        self.btn_join.clicked.connect(lambda: self._open_join_dialog())
         # Campo opcional: instante exacto a comparar en el preview
         # (HH:MM:SS o MM:SS o segundos). Vacío = frame aleatorio.
         self.preview_time_label = QLabel("Frame at")
@@ -1203,13 +1197,12 @@ class MainWindow(QMainWindow):
         self.btn_abort = QPushButton("Abort")
         self.btn_abort.setEnabled(False)
         self.btn_abort.clicked.connect(self._abort)
-        for _btn in (self.btn_compress, self.btn_preview, self.btn_join, self.btn_add_queue, self.btn_abort):
+        for _btn in (self.btn_compress, self.btn_preview, self.btn_add_queue, self.btn_abort):
             _btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             _btn.setMinimumWidth(0)
 
         bottom_layout.addWidget(self.btn_compress)
         bottom_layout.addWidget(self.btn_preview)
-        bottom_layout.addWidget(self.btn_join)
         bottom_layout.addWidget(self.preview_time_label)
         bottom_layout.addWidget(self.preview_time_edit)
         bottom_layout.addWidget(self.btn_add_queue)
@@ -1808,9 +1801,19 @@ class MainWindow(QMainWindow):
                 "video and do not modify it.",
             )
             return
+        base_titles = []
+        try:
+            base_titles = list(
+                (self.settings_panel.get_settings() or {}).get(
+                    "audio_track_titles"
+                ) or []
+            )
+        except Exception:
+            base_titles = []
         try:
             dialog = VideoToolsDialog(
-                self.ffmpeg_path, input_path, self.output_dir, self
+                self.ffmpeg_path, input_path, self.output_dir, self,
+                base_titles=base_titles,
             )
             dialog.exec()
         except Exception as exc:

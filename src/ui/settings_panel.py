@@ -2,6 +2,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -26,6 +27,8 @@ class SettingsPanel(QWidget):
         self.hardware_info = hardware_info or {}
         self.compatible_codecs = compatible_codecs or {}
         self.available_devices = self._build_available_devices()
+        self._audio_tracks = []
+        self._audio_name_edits = []
         self._setup_ui()
 
     def refresh(self, hardware_info, compatible_codecs):
@@ -203,10 +206,42 @@ class SettingsPanel(QWidget):
         grid.addWidget(self.audio_track_label, 11, 0)
         grid.addWidget(self.audio_track_combo, 11, 1)
 
+        # Nombres de las pistas de audio del vídeo importado. La casilla
+        # despliega una línea editable por pista; los campos vacíos conservan
+        # el título original y los nombres se escriben en el archivo exportado.
+        self.audio_names_check = QCheckBox("Rename audio tracks")
+        self.audio_names_check.setToolTip(
+            "Give a name to each audio track of this video. The name is "
+            "written to the exported file; leave a field empty to keep the "
+            "original title."
+        )
+        self.audio_names_check.setVisible(False)
+        self.audio_names_check.toggled.connect(self._on_audio_names_toggled)
+        grid.addWidget(self.audio_names_check, 12, 0, 1, 2)
+
+        self.audio_names_box = QWidget()
+        names_layout = QVBoxLayout(self.audio_names_box)
+        names_layout.setContentsMargins(0, 0, 0, 0)
+        names_layout.setSpacing(4)
+        self.audio_names_form = QFormLayout()
+        self.audio_names_form.setContentsMargins(0, 0, 0, 0)
+        self.audio_names_form.setSpacing(4)
+        self.audio_names_form.setLabelAlignment(Qt.AlignLeft)
+        names_layout.addLayout(self.audio_names_form)
+        names_hint = QLabel(
+            "Leave a name empty to keep the original. Names are written to "
+            "the exported file."
+        )
+        names_hint.setWordWrap(True)
+        names_hint.setStyleSheet("color: #5f6f7f; font-size: 10px;")
+        names_layout.addWidget(names_hint)
+        self.audio_names_box.setVisible(False)
+        grid.addWidget(self.audio_names_box, 13, 0, 1, 2)
+
         # Audio boost
         self.audio_boost_check = QCheckBox("Audio Boost (normalize volume)")
         self.audio_boost_check.setChecked(False)
-        grid.addWidget(self.audio_boost_check, 12, 1)
+        grid.addWidget(self.audio_boost_check, 14, 1)
 
         # Desplegable de Audio Boost avanzado. Va en la misma fila que la
         # casilla (a su izquierda), cerrado por defecto: el usuario que solo
@@ -223,11 +258,11 @@ class SettingsPanel(QWidget):
             "y limitación de picos. Sin tocar nada aquí, el boost se aplica\n"
             "igual que siempre."
         )
-        grid.addWidget(self.audio_fx_toggle, 12, 0, alignment=Qt.AlignLeft)
+        grid.addWidget(self.audio_fx_toggle, 14, 0, alignment=Qt.AlignLeft)
 
         self.audio_fx_panel = AudioFxPanel()
         self.audio_fx_panel.setVisible(False)
-        grid.addWidget(self.audio_fx_panel, 13, 0, 1, 2)
+        grid.addWidget(self.audio_fx_panel, 15, 0, 1, 2)
 
         self.audio_fx_toggle.toggled.connect(self._on_audio_fx_toggle_clicked)
         self.audio_fx_panel.changed.connect(self._on_audio_fx_changed)
@@ -235,7 +270,7 @@ class SettingsPanel(QWidget):
         # Trim
         self.trim_check = QCheckBox("Trim (only export a portion of the video)")
         self.trim_check.toggled.connect(self._on_trim_toggled)
-        grid.addWidget(self.trim_check, 13, 1)
+        grid.addWidget(self.trim_check, 15, 1)
 
         self.start_edit = QLineEdit("00:00:00")
         self.end_edit = QLineEdit("00:00:00")
@@ -246,7 +281,7 @@ class SettingsPanel(QWidget):
         trim_layout.addWidget(self.start_edit)
         trim_layout.addWidget(QLabel("End"))
         trim_layout.addWidget(self.end_edit)
-        grid.addLayout(trim_layout, 14, 1)
+        grid.addLayout(trim_layout, 16, 1)
 
         # Velocidad GPU: NVENC p1 + ULL. Solo afecta a codecs *_nvenc; en CPU
         # o en AMD/Intel no cambia nada. Activado por defecto porque el uso
@@ -259,7 +294,7 @@ class SettingsPanel(QWidget):
             "Faster renders; at the same bitrate the image may look a bit\n"
             "softer than the default preset. Uncheck for maximum quality."
         )
-        grid.addWidget(self.gpu_fast_check, 15, 1)
+        grid.addWidget(self.gpu_fast_check, 17, 1)
 
         layout.addWidget(group)
         layout.addStretch()
@@ -344,6 +379,12 @@ class SettingsPanel(QWidget):
         except Exception:
             pass
 
+    def _on_audio_names_toggled(self, checked):
+        """Muestra/oculta las líneas de nombre de las pistas."""
+        self.audio_names_box.setVisible(bool(checked))
+        if checked and self._audio_name_edits:
+            self._audio_name_edits[0].setFocus()
+
     def _refresh_audio_track_enabled(self):
         has_tracks = self.audio_track_combo.count() > 0
         audio_enabled = self.audio_combo.currentData() != "noaudio"
@@ -357,6 +398,34 @@ class SettingsPanel(QWidget):
         stable when a file also contains subtitles/data streams.
         """
         tracks = list(tracks or [])
+        self._audio_tracks = tracks
+        # Una fila editable por pista. El título actual queda relleno para
+        # poder corregirlo; dejarlo vacío significa conservar el original.
+        while self.audio_names_form.rowCount():
+            self.audio_names_form.removeRow(0)
+        self._audio_name_edits = []
+        for position, track in enumerate(tracks):
+            if not isinstance(track, dict):
+                continue
+            try:
+                audio_index = int(track.get("audio_index", position))
+            except (TypeError, ValueError, AttributeError):
+                audio_index = position
+            bits = [f"Track {audio_index + 1}"]
+            language = str(track.get("language") or "").strip()
+            codec = str(track.get("codec_name") or "").strip()
+            channels = track.get("channels")
+            if language:
+                bits.append(language)
+            if codec:
+                bits.append(codec.upper())
+            if channels:
+                bits.append(f"{channels} ch")
+            edit = QLineEdit(str(track.get("title") or "").strip())
+            edit.setPlaceholderText("Keep original")
+            edit.setMaxLength(200)
+            self.audio_names_form.addRow(" — ".join(bits), edit)
+            self._audio_name_edits.append(edit)
         previous = self.audio_track_combo.currentData()
         self.audio_track_combo.blockSignals(True)
         self.audio_track_combo.clear()
@@ -397,6 +466,13 @@ class SettingsPanel(QWidget):
         visible = bool(tracks)
         self.audio_track_label.setVisible(visible)
         self.audio_track_combo.setVisible(visible)
+        # Cada importación empieza con el renombrado cerrado; los nombres
+        # anteriores no se arrastran a otro vídeo.
+        self.audio_names_check.blockSignals(True)
+        self.audio_names_check.setChecked(False)
+        self.audio_names_check.blockSignals(False)
+        self.audio_names_check.setVisible(visible)
+        self.audio_names_box.setVisible(False)
         self._refresh_audio_track_enabled()
 
     def _on_trim_toggled(self, checked):
@@ -431,6 +507,11 @@ class SettingsPanel(QWidget):
         self.ai_bitrate_label.setText(text)
 
     def get_settings(self):
+        track_titles = []
+        if self.audio_names_check.isChecked():
+            track_titles = [
+                edit.text().strip() for edit in self._audio_name_edits
+            ]
         return {
             "mode": self.mode_combo.currentText(),
             "bitrate": self.value_spin.value(),
@@ -446,6 +527,7 @@ class SettingsPanel(QWidget):
             "audio_fx": self.audio_fx_panel.get_effects(),
             "audio_stream_index": self.audio_track_combo.currentData(),
             "audio_stream_label": self.audio_track_combo.currentText(),
+            "audio_track_titles": track_titles,
             "trim": self.trim_check.isChecked(),
             "start_time": self.start_edit.text() if self.trim_check.isChecked() else None,
             "end_time": self.end_edit.text() if self.trim_check.isChecked() else None,

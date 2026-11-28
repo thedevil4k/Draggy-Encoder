@@ -2,6 +2,12 @@ import logging
 import os
 import sys
 
+# Qt Multimedia debe usar el backend FFmpeg incluido en el bundle: es el que
+# abre MKV/HEVC sin depender de los códecs instalados en Windows. Tiene que
+# quedar fijado antes de crear el primer QMediaPlayer (reproductor de vídeo
+# de las herramientas y del editor de sincronía).
+os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
+
 logger = logging.getLogger(__name__)
 
 # Inyectar runtimes de IA locales lo antes posible para que imports

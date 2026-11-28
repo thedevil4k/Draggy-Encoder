@@ -42,6 +42,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ffmpeg.runner import get_video_info
+from src.ui.video_player import VideoPlayer, VideoPreview
 from src.processing.audio_sync import (
     FRAME_SECONDS,
     MAX_OFFSET_SECONDS,
@@ -426,6 +428,12 @@ class AudioSyncDialog(QDialog):
         self._detect_worker = None
         self._base_label = base_label
         self._dub_label = dub_label or os.path.basename(dub_path)
+        try:
+            info = get_video_info(ffmpeg_path, base_path) or {}
+        except Exception:
+            info = {}
+        self._has_video = bool(info.get("width") and info.get("height"))
+        self._video = None
 
         self._stream = _PcmStream(self)
         self._stream.open(QIODevice.OpenModeFlag.ReadOnly)
@@ -434,11 +442,20 @@ class AudioSyncDialog(QDialog):
         self._timer.timeout.connect(self._on_tick)
 
         self.setWindowTitle("Sync the added audio")
-        self.resize(940, 540)
-        self.setMinimumSize(720, 460)
+        self.resize(1180, 620)
+        self.setMinimumSize(900, 500)
         self._build_ui()
         self._apply_styles()
         self._start_loading()
+        if self._has_video:
+            # El vídeo va mudo: el sonido lo pone QAudioSink (original o
+            # añadido) y este reproductor solo acompaña con la imagen.
+            self._video = VideoPlayer(self)
+            self._video.frame_ready.connect(self._on_video_frame)
+            self._video.error.connect(self._on_video_error)
+            self._video.load(self.base_path)
+        else:
+            self.preview.set_message("This file has no picture (audio only).")
 
     # -------------------------------------------------------------------- UI
     def _build_ui(self) -> None:
@@ -462,7 +479,15 @@ class AudioSyncDialog(QDialog):
         )
         self.waveform.set_delay(self._delay)
         self.waveform.seek_requested.connect(self._seek)
-        root.addWidget(self.waveform, 1)
+
+        # El vídeo va al lado de las ondas, en la misma línea de tiempo: así se
+        # ve la vocalización mientras se compara el audio original y el añadido.
+        preview_row = QHBoxLayout()
+        preview_row.setSpacing(10)
+        self.preview = VideoPreview(self, show_time=True)
+        preview_row.addWidget(self.preview, 2)
+        preview_row.addWidget(self.waveform, 3)
+        root.addLayout(preview_row, 1)
 
         transport = QHBoxLayout()
         transport.setSpacing(8)
@@ -651,13 +676,16 @@ class AudioSyncDialog(QDialog):
         )
         self.waveform.set_position(self._pos)
         self._update_clock()
+        if self._video is not None:
+            self._video.seek(self._pos)
         if not self._load_chunk(self._pos):
             return
         self._set_controls_enabled(True)
         self.status.setText(
             "Click the waveform to move; Play then Original / Added dub to "
-            "compare the same moment. Move the delay until the two waveforms "
-            "line up and the lines fall together."
+            "compare the same moment while the picture shows the "
+            "vocalisation. Move the delay until the two waveforms line up "
+            "and the lines fall together."
         )
 
     def _on_waveforms_failed(self, message: str) -> None:
@@ -770,6 +798,8 @@ class AudioSyncDialog(QDialog):
         self._stream.set_seconds(max(0.0, self._pos - self._chunk_start))
         self._pos_origin = self._pos
         self._clock_origin = time.monotonic()
+        if self._video is not None:
+            self._video.play(self._pos)
         self._sink.start(self._stream)
         self._playing = True
         self.btn_play.setText("Pause")
@@ -779,6 +809,8 @@ class AudioSyncDialog(QDialog):
         if self._playing:
             self._pos = min(self._chunk_end, self._current_position())
         self._stop_audio()
+        if self._video is not None:
+            self._video.pause()
         self.waveform.set_position(self._pos)
         self._update_clock()
 
@@ -786,6 +818,10 @@ class AudioSyncDialog(QDialog):
         self._timer.stop()
         self._playing = False
         self.btn_play.setText("Play")
+        # El vídeo se para con el audio (incluido el cambio de trozo): si
+        # siguiera reproduciéndose, al reanudar iría por delante del sonido.
+        if self._video is not None:
+            self._video.pause()
         if self._sink is not None:
             try:
                 self._sink.stop()
@@ -819,6 +855,7 @@ class AudioSyncDialog(QDialog):
         self._pos = position
         self.waveform.set_position(position)
         self._update_clock()
+        self.preview.set_time(position)
 
     def _seek(self, seconds: float) -> None:
         was_playing = self._playing
@@ -833,8 +870,17 @@ class AudioSyncDialog(QDialog):
         self._pos = target
         self.waveform.set_position(target)
         self._update_clock()
+        if self._video is not None:
+            self._video.seek(target)
         if was_playing:
             self._start_playback()
+
+    def _on_video_frame(self, image) -> None:
+        self.preview.set_frame(image)
+        self.preview.set_time(self._pos)
+
+    def _on_video_error(self, message: str) -> None:
+        self.preview.set_message(message)
 
     # ----------------------------------------------------------------- delay
     def _set_delay(self, value: float) -> None:
@@ -905,6 +951,8 @@ class AudioSyncDialog(QDialog):
 
     def _stop_workers(self) -> bool:
         busy = False
+        if self._video is not None:
+            self._video.stop()
         for worker in (self._wave_worker, self._detect_worker):
             if worker is not None and worker.isRunning():
                 worker.cancel()

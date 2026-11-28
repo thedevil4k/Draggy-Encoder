@@ -7807,6 +7807,29 @@ def test_build_args_maps_selected_audio_track():
     assert "0:a:" not in " ".join(noaudio)
 
 
+def test_build_args_writes_the_renamed_audio_titles():
+    """The names typed after importing reach the output stream metadata."""
+    from src.ffmpeg.runner import build_args
+
+    keep_all = build_args("/in.mkv", "/out.mkv", {
+        "codec": "libx264", "bitrate": 1500, "audio": "copy",
+        "audio_stream_index": -1, "format": "mkv",
+        "audio_track_titles": ["English", "", "Commentary"],
+    })
+    assert keep_all[keep_all.index("title=English") - 1] == "-metadata:s:a:0"
+    assert keep_all[keep_all.index("title=Commentary") - 1] == "-metadata:s:a:2"
+    assert "-metadata:s:a:1" not in keep_all
+
+    one = build_args("/in.mkv", "/out.mp4", {
+        "codec": "libx264", "bitrate": 1500, "audio": "copy",
+        "audio_stream_index": 2, "format": "mp4",
+        "audio_track_titles": ["English", "", "Commentary"],
+    })
+    assert one[one.index("title=Commentary") - 1] == "-metadata:s:a:0"
+    assert one[one.index("handler_name=Commentary") - 1] == "-metadata:s:a:0"
+    assert "-metadata:s:a:1" not in one
+
+
 def test_parse_audio_stream_index():
     """parse_audio_stream_index normaliza None/válido/-1 e inválido."""
     from src.ffmpeg.runner import KEEP_ALL_AUDIO, parse_audio_stream_index
@@ -7836,11 +7859,23 @@ def test_settings_panel_exposes_selected_audio_track(qapp):
     assert panel.audio_track_combo.itemData(0) == -1
     # Por defecto conserva TODAS las pistas.
     assert panel.get_settings()["audio_stream_index"] == -1
+    # El renombrado está disponible y cerrado hasta marcar la casilla.
+    assert panel.audio_names_check.isVisible()
+    assert not panel.audio_names_check.isChecked()
+    assert panel.get_settings()["audio_track_titles"] == []
+    assert len(panel._audio_name_edits) == 2
+    panel.audio_names_check.setChecked(True)
+    assert panel.audio_names_box.isVisible()
+    panel._audio_name_edits[1].setText("Castellano")
+    assert panel.get_settings()["audio_track_titles"] == [
+        "English", "Castellano",
+    ]
     # Elegir una pista concreta sigue funcionando (Español = índice 1).
     panel.audio_track_combo.setCurrentIndex(2)
     settings = panel.get_settings()
     assert settings["audio_stream_index"] == 1
     assert "Español" in settings["audio_stream_label"]
+    assert settings["audio_track_titles"] == ["English", "Castellano"]
 
 
 # ==----------------------------------------------------------------------
