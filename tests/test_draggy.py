@@ -7843,8 +7843,10 @@ def test_join_mode_keeps_audio_boost_without_an_imported_video(qapp):
     assert editor.track_list.count() == 1
     assert "Joined timeline audio" in editor.track_list.item(0).text()
     assert editor.boost_box.isEnabled()
-    # La timeline exporta una pista mezclada: no hay nombre por pista.
+    # La timeline exporta una pista mezclada: no hay nombre por pista ni
+    # otras filas a las que copiar ajustes.
     assert not editor.name_edit.isEnabled()
+    assert not editor.apply_all_button.isEnabled()
     assert panel.get_settings()["audio_boost"] is False
 
     editor.boost_box.setChecked(True)
@@ -7919,6 +7921,88 @@ def test_settings_panel_exposes_selected_audio_track(qapp):
     assert settings["audio_stream_index"] == 1
     assert "Español" in settings["audio_stream_label"]
     assert settings["audio_track_titles"] == ["English", "Castellano"]
+
+
+def test_apply_track_settings_to_all_tracks(qapp):
+    """Un botón copia boost, ganancia y efectos a todas las pistas."""
+    from src.ffmpeg import audio_fx
+    from src.ui.settings_panel import SettingsPanel
+
+    panel = SettingsPanel(hardware_info={})
+    panel.show()
+    panel.set_audio_tracks([
+        {"audio_index": 0, "codec_name": "aac", "language": "eng",
+         "title": "English", "channels": 2},
+        {"audio_index": 1, "codec_name": "aac", "language": "spa",
+         "title": "Español", "channels": 2},
+        {"audio_index": 2, "codec_name": "ac3", "language": "fra",
+         "title": "Commentaire", "channels": 2},
+    ])
+    editor = panel.audio_editor
+    assert editor.apply_all_button.isEnabled()
+
+    effects = audio_fx.default_effects()
+    effects["enabled"] = True
+    effects["eq"]["enabled"] = True
+    effects["eq"]["bass"] = 5.0
+    editor.boost_box.setChecked(True)
+    editor.gain_spin.setValue(-2.5)
+    editor.fx_panel.set_effects(effects, emit=True)
+
+    editor.apply_all_button.click()
+    tracks = panel.get_settings()["audio_track_settings"]
+    expected = audio_fx.sanitize_effects(effects)
+    for track in tracks:
+        assert track["boost"] is True
+        assert track["gain_db"] == -2.5
+        assert track["effects"] == expected
+    # Los nombres son de cada pista y no se copian.
+    assert [track["title"] for track in tracks] == [
+        "English", "Español", "Commentaire",
+    ]
+
+    # La fila copiada se ve y se carga al seleccionarla.
+    editor.track_list.setCurrentRow(1)
+    assert "boost" in editor.track_list.item(1).text()
+    assert "gain -2.5 dB" in editor.track_list.item(1).text()
+    assert editor.gain_spin.value() == -2.5
+    assert editor.fx_panel.get_effects() == expected
+
+    # Aplicar desde una pista SIN boost también apaga el boost de las demás;
+    # la ganancia y los efectos se copian igual.
+    editor.track_list.setCurrentRow(0)
+    editor.boost_box.setChecked(False)
+    editor.apply_all_button.click()
+    settings = panel.get_settings()
+    assert settings["audio_boost"] is False
+    for track in settings["audio_track_settings"]:
+        assert track["boost"] is False
+        assert track["gain_db"] == -2.5
+        assert track["effects"] == expected
+    assert "boost" not in editor.track_list.item(1).text()
+
+    # Entrar y salir de Join conserva lo copiado y no deja el botón activo
+    # sobre la pista mezclada.
+    panel.set_join_mode(True)
+    assert not editor.apply_all_button.isEnabled()
+    panel.set_join_mode(False)
+    assert editor.apply_all_button.isEnabled()
+    restored = panel.get_settings()["audio_track_settings"]
+    assert [track["gain_db"] for track in restored] == [-2.5, -2.5, -2.5]
+    assert [track["title"] for track in restored] == [
+        "English", "Español", "Commentaire",
+    ]
+
+
+def test_apply_to_all_is_disabled_with_a_single_track(qapp):
+    """Con una sola pista no hay nada que copiar."""
+    from src.ui.settings_panel import SettingsPanel
+
+    panel = SettingsPanel(hardware_info={})
+    panel.set_audio_tracks([
+        {"audio_index": 0, "codec_name": "aac", "channels": 2},
+    ])
+    assert not panel.audio_editor.apply_all_button.isEnabled()
 
 
 # ==----------------------------------------------------------------------

@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QPushButton,
     QToolButton,
     QVBoxLayout,
 )
@@ -122,6 +123,14 @@ class AudioTracksPanel(QGroupBox):
         )
         self.gain_spin.valueChanged.connect(self._on_gain_changed)
         level_row.addWidget(self.gain_spin)
+
+        self.apply_all_button = QPushButton("Apply to all tracks")
+        self.apply_all_button.setToolTip(
+            "Copy this track's Audio Boost, gain and effects to every other "
+            "track. Names stay per-track."
+        )
+        self.apply_all_button.clicked.connect(self._on_apply_all)
+        level_row.addWidget(self.apply_all_button)
         root.addLayout(level_row)
 
         # Los efectos van plegados, como el antiguo "Avanzado": el editor
@@ -147,6 +156,7 @@ class AudioTracksPanel(QGroupBox):
             "color: #00cccc; font-size: 10px; font-weight: normal;"
         )
         root.addWidget(self.status)
+        self._sync_apply_all_enabled()
 
     # ------------------------------------------------------------------
     # Estado
@@ -234,6 +244,7 @@ class AudioTracksPanel(QGroupBox):
         )
         if self._tracks:
             self._load_row(0)
+        self._sync_apply_all_enabled()
         self.setVisible(bool(self._tracks))
 
     def set_join_mode(self, enabled: bool) -> None:
@@ -291,6 +302,7 @@ class AudioTracksPanel(QGroupBox):
         self.fx_toggle.setEnabled(self._enabled)
         self.fx_panel.setEnabled(self._enabled)
         self._sync_name_enabled()
+        self._sync_apply_all_enabled()
 
     def _sync_name_enabled(self) -> None:
         """El nombre se escribe por pista; en Join hay una sola mezclada."""
@@ -298,6 +310,29 @@ class AudioTracksPanel(QGroupBox):
             self._tracks[self._current].get("join")
         )
         self.name_edit.setEnabled(self._enabled and not join)
+
+    def _sync_apply_all_enabled(self) -> None:
+        """Copiar a todas solo tiene sentido con varias pistas reales."""
+        self.apply_all_button.setEnabled(
+            self._enabled and len(self._tracks) > 1
+        )
+
+    def _on_apply_all(self) -> None:
+        """Copia boost, ganancia y efectos de esta fila a todas las demás."""
+        if not (0 <= self._current < len(self._tracks)):
+            return
+        self._store()
+        source = self._tracks[self._current]
+        for row, track in enumerate(self._tracks):
+            if row == self._current:
+                continue
+            track["boost"] = bool(source["boost"])
+            track["gain_db"] = float(source["gain_db"])
+            track["effects"] = audio_fx.sanitize_effects(source["effects"])
+            self._refresh_item(row)
+        self.status.setText(
+            "Applied this track's Audio Boost, gain and effects to all tracks."
+        )
 
     def _track_text(self, row: int) -> str:
         track = self._tracks[row]

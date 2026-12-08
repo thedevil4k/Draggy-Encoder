@@ -242,7 +242,9 @@ Video tools. For the selected track you can:
   (`loudnorm` `I=-16` / `TP=-1.5` / `LRA=11`) for THAT track;
 - add its own gain in dB, with or without the boost;
 - open the equalizer (bass/mid/treble), the dynamic-range compressor
-  (threshold, ratio, attack, release, with presets) and the peak limiter.
+  (threshold, ratio, attack, release, with presets) and the peak limiter;
+- use **Apply to all tracks** to copy the selected track's boost, gain and
+  effects to every other track at once (names stay per-track).
 
 Each track is measured and filtered on its own: boosting the second track does
 not touch the first, and a track with nothing enabled is copied untouched. The
