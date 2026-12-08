@@ -4029,12 +4029,16 @@ class MainWindow(QMainWindow):
             except Exception:
                 ffmpeg_path = None
         self.settings_panel.audio_fx_panel.set_playback_state(True)
+        # Se escucha la pista que se está editando, con SUS efectos, aunque el
+        # render conserve todas las pistas (ahí "la que se oye" no está clara).
         self._audio_preview.play(
             ffmpeg_path,
             str(video_path),
-            settings.get("audio_fx"),
+            self.settings_panel.selected_audio_effects(),
             start_time=settings.get("start_time"),
-            audio_stream_index=settings.get("audio_stream_index") or 0,
+            audio_stream_index=(
+                self.settings_panel.selected_audio_stream_index()
+            ),
         )
 
     def _on_audio_preview_stopped(self):

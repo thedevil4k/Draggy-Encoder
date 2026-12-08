@@ -441,6 +441,23 @@ def get_video_info(ffmpeg_path, video_path):
         return {}
 
 
+# Nombres de pista que rellena FFmpeg por defecto. No son un título elegido
+# por nadie y no deben aparecer como nombre de la pista en la app.
+_GENERIC_TRACK_NAMES = {
+    "soundhandler", "sound handler", "audiohandler", "audio handler",
+    "videohandler", "video handler",
+}
+
+
+def _display_title(tags):
+    """Título visible de una pista, o "" si solo tiene un nombre genérico."""
+    for key in ("title", "handler_name", "name"):
+        value = str(tags.get(key) or "").strip()
+        if value and value.lower() not in _GENERIC_TRACK_NAMES:
+            return value
+    return ""
+
+
 def get_audio_streams(ffmpeg_path, video_path):
     """Return the audio tracks in ``video_path`` in FFmpeg audio order.
 
@@ -459,7 +476,7 @@ def get_audio_streams(ffmpeg_path, video_path):
             "-select_streams", "a",
             "-show_entries",
             "stream=index,codec_name,channels,channel_layout,sample_rate,bit_rate:"
-            "stream_tags=language,title",
+            "stream_tags=language,title,handler_name,name",
             "-of", "json",
             video_path,
         ]
@@ -484,7 +501,14 @@ def get_audio_streams(ffmpeg_path, video_path):
                 "sample_rate": stream.get("sample_rate", ""),
                 "bit_rate": stream.get("bit_rate", ""),
                 "language": tags.get("language", ""),
-                "title": tags.get("title", ""),
+                # Un MP4 no guarda ``title`` por pista: el nombre visible que
+                # escribe FFmpeg va en ``handler_name`` (y el muxer de MOV lo
+                # copia a ``name``). Sin este respaldo, el vídeo exportado con
+                # pistas renombradas se volvía a importar con los nombres
+                # vacíos y parecía que el renombrado no había hecho nada.
+                # Los nombres genéricos que pone FFmpeg por defecto no son un
+                # título: mostrarlos llenaría el editor de "SoundHandler".
+                "title": _display_title(tags),
             })
         return tracks
     except Exception:
@@ -828,11 +852,24 @@ def build_args(input_path, output_path, settings, loudnorm_meas=None):
     # calculada para otra pista; con ``-filter_complex`` cada pista lleva la
     # suya. Sin mediciones por pista (una sola pista, o medición que falló)
     # esto devuelve [] y manda el ``-af`` y el mapeo de siempre.
+    #
+    # Con el editor de pistas cada una trae sus ajustes: su boost, su ganancia
+    # y sus efectos. Esa ruta manda sobre la global y sabe además qué pistas se
+    # quedan copiadas tal cual (las que no piden nada).
+    plan = []
+    per_track_args = []
+    filtered_tracks = []
+    if audio != "noaudio":
+        plan = audio_track_plan(settings, loudnorm_meas)
+        if plan:
+            per_track_args, filtered_tracks = build_track_audio_args(plan)
     por_pista = []
-    if audio_boost and audio != "noaudio":
+    if not plan and audio_boost and audio != "noaudio":
         por_pista = build_per_stream_boost_args(settings, loudnorm_meas)
     if audio != "noaudio":
-        if por_pista:
+        if per_track_args:
+            args.extend(per_track_args)
+        elif por_pista:
             args.extend(por_pista)
         elif audio_stream_index == KEEP_ALL_AUDIO:
             args.extend(["-map", "0:a?"])
@@ -841,6 +878,12 @@ def build_args(input_path, output_path, settings, loudnorm_meas=None):
 
     if audio == "noaudio":
         args.extend(["-an"])
+    elif plan:
+        # Con un plan por pista NO se aplica el boost global: si la pista
+        # elegida no lo tiene, se copia tal cual aunque otra pista lo tenga.
+        # Una pista filtrada no se puede copiar; las demás sí.
+        codec_a = "libmp3lame" if audio == "mp3" else "aac"
+        args.extend(track_codec_args(plan, filtered_tracks, codec_a))
     elif audio == "copy" and not audio_boost:
         # Sin boost y Copy → preservamos audio original
         args.extend(["-c:a", "copy"])
@@ -1025,6 +1068,173 @@ def build_per_stream_boost_args(settings, mediciones, audio_input="0"):
         args.extend(["-map", etiqueta])
         args.extend(["-map_metadata:s:a:%d" % indice,
                      "%s:s:a:%d" % (audio_input, indice)])
+    return args
+
+
+# ---------------------------------------------------------------------------
+# Editor de pistas: un ajuste por pista
+# ---------------------------------------------------------------------------
+#
+# El editor de la ventana principal manda ``audio_track_settings``: una entrada
+# por pista de ENTRADA (el mismo orden que ffprobe), con su nombre, su boost,
+# su ganancia y sus efectos. Estas funciones convierten eso en filtros por
+# pista. Son la única traducción: la ruta estándar, la ruta IA y el mux usan
+# las mismas, y por eso no se pueden separar.
+
+
+def audio_track_settings(settings):
+    """Entradas por pista del editor, o lista vacía si no hay editor."""
+    entries = settings.get("audio_track_settings")
+    if not isinstance(entries, (list, tuple)):
+        return []
+    return [entry if isinstance(entry, dict) else {} for entry in entries]
+
+
+def _entry_gain(entry):
+    """Ganancia en dB de una entrada del editor (0 si falta o no es un número)."""
+    try:
+        return float(entry.get("gain_db") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _track_settings(settings, index):
+    """``(boost, ganancia_db, efectos)`` de una pista.
+
+    Sin entrada propia se usan los ajustes globales de siempre: los llamadores
+    antiguos (CLI, herramientas, colas guardadas) siguen comportándose igual.
+    """
+    entries = audio_track_settings(settings)
+    if 0 <= index < len(entries):
+        entry = entries[index]
+        return bool(entry.get("boost")), _entry_gain(entry), entry.get("effects")
+    return bool(settings.get("audio_boost")), 0.0, settings.get("audio_fx")
+
+
+def audio_tracks_need_rework(settings):
+    """¿Alguna pista pide boost o ganancia propia?
+
+    Sirve para abrir la fase de audio del render IA cuando el trabajo viene de
+    las pistas y no del ``audio_boost`` global. Los efectos no cuentan solos:
+    son parte del boost de la pista (con la casilla apagada no suenan, igual
+    que antes), así que no deben forzar una recodificación por sí mismos.
+    """
+    return any(
+        bool(entry.get("boost")) or abs(_entry_gain(entry)) > 1e-9
+        for entry in audio_track_settings(settings)
+    )
+
+
+def join_audio_gain_db(settings):
+    """Ganancia del mezclado de una timeline Join.
+
+    La timeline exporta UNA pista mezclada, y el editor en modo Join manda
+    exactamente una fila. Solo en ese caso su ganancia es la del mezclado:
+    con varias pistas (un vídeo normal) esa ganancia pertenece a una pista y
+    no se puede aplicar al conjunto.
+    """
+    entries = audio_track_settings(settings)
+    return _entry_gain(entries[0]) if len(entries) == 1 else 0.0
+
+
+def track_audio_filter(settings, index, measured):
+    """Filtros de UNA pista: boost (con sus efectos) y ganancia.
+
+    La ganancia va DESPUÉS del boost, para que el nivel que el usuario pide
+    sea el del resultado y no el de la fuente sin normalizar.
+    """
+    boost, gain, effects = _track_settings(settings, index)
+    parts = []
+    if boost:
+        parts.append(build_boost_filter({"audio_fx": effects}, measured))
+    if abs(gain) > 1e-9:
+        parts.append(f"volume={gain:.2f}dB")
+    return ",".join(part for part in parts if part)
+
+
+def audio_track_plan(settings, measurements):
+    """Qué pistas salen, de qué entrada y con qué filtro.
+
+    ``measurements`` es una medición (una sola pista de salida) o una lista
+    alineada con las pistas de entrada (conservar todas). Devuelve entradas
+    con ``in`` (índice de entrada), ``out`` (índice de salida, en el mismo
+    orden que la entrada) y ``filter`` (vacío = se copia tal cual).
+    """
+    entries = audio_track_settings(settings)
+    if not entries:
+        return []
+    selected = parse_audio_stream_index(settings.get("audio_stream_index", 0))
+    if selected == KEEP_ALL_AUDIO:
+        indices = list(range(len(entries)))
+    elif 0 <= selected < len(entries):
+        indices = [selected]
+    else:
+        return []
+    plan = []
+    for out_index, in_index in enumerate(indices):
+        if isinstance(measurements, (list, tuple)):
+            measured = (
+                measurements[in_index] if in_index < len(measurements) else None
+            )
+        else:
+            measured = measurements if len(indices) == 1 else None
+        plan.append({
+            "in": in_index,
+            "out": out_index,
+            "filter": track_audio_filter(settings, in_index, measured),
+        })
+    return plan
+
+
+def build_track_audio_args(plan):
+    """``-filter_complex`` y mapas para un plan por pista.
+
+    Devuelve ``(args, salidas_filtradas)``. Las pistas sin filtro se mapean
+    tal cual (se copian); TODAS llevan su ``-map_metadata`` explícito: en
+    cuanto hay un ``-filter_complex`` o un mapa de metadatos por stream,
+    ffmpeg deja de heredar idioma y nombre en las pistas copiadas (se pierden
+    y salen como ``und``/``SoundHandler``). El orden de salida es el de
+    entrada, que es lo que necesitan los títulos: el índice de salida y el de
+    entrada son el mismo.
+    """
+    if not plan or not any(entry["filter"] for entry in plan):
+        return [], []
+    chains = []
+    filtered = []
+    for entry in plan:
+        if not entry["filter"]:
+            continue
+        label = "[atrk%d]" % entry["out"]
+        chains.append(
+            "[0:a:%d]%s%s" % (entry["in"], entry["filter"], label)
+        )
+        filtered.append(entry["out"])
+    args = ["-filter_complex", ";".join(chains)]
+    for entry in plan:
+        if entry["filter"]:
+            args.extend(["-map", "[atrk%d]" % entry["out"]])
+        else:
+            args.extend(["-map", "0:a:%d?" % entry["in"]])
+        args.extend([
+            "-map_metadata:s:a:%d" % entry["out"],
+            "0:s:a:%d" % entry["in"],
+        ])
+    return args, filtered
+
+
+def track_codec_args(plan, filtered, encoder):
+    """``-c:a:N`` por pista: las filtradas con ``encoder``, las demás copiadas.
+
+    Una pista que solo cambia de nombre o se conserva no se toca: copiarla
+    mantiene su calidad y su codec original (AAC, Opus, AC-3...).
+    """
+    args = []
+    for entry in plan:
+        out = entry["out"]
+        if out in filtered:
+            args.extend([f"-c:a:{out}", encoder, f"-b:a:{out}", "192k"])
+        else:
+            args.extend([f"-c:a:{out}", "copy"])
     return args
 
 

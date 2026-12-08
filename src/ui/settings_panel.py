@@ -2,7 +2,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -10,7 +9,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QSlider,
     QSpinBox,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -18,7 +16,7 @@ from PySide6.QtWidgets import (
 from src.config import ASPECT_RATIOS, AUDIO_OPTIONS, FORMATS, RESOLUTIONS
 from src.hardware.codecs import get_available_devices_with_codecs
 from src import preferences
-from src.ui.audio_fx_panel import AudioFxPanel
+from src.ui.audio_tracks_panel import AudioTracksPanel
 
 
 class SettingsPanel(QWidget):
@@ -28,7 +26,6 @@ class SettingsPanel(QWidget):
         self.compatible_codecs = compatible_codecs or {}
         self.available_devices = self._build_available_devices()
         self._audio_tracks = []
-        self._audio_name_edits = []
         self._setup_ui()
 
     def refresh(self, hardware_info, compatible_codecs):
@@ -206,67 +203,6 @@ class SettingsPanel(QWidget):
         grid.addWidget(self.audio_track_label, 11, 0)
         grid.addWidget(self.audio_track_combo, 11, 1)
 
-        # Nombres de las pistas de audio del vídeo importado. La casilla
-        # despliega una línea editable por pista; los campos vacíos conservan
-        # el título original y los nombres se escriben en el archivo exportado.
-        self.audio_names_check = QCheckBox("Rename audio tracks")
-        self.audio_names_check.setToolTip(
-            "Give a name to each audio track of this video. The name is "
-            "written to the exported file; leave a field empty to keep the "
-            "original title."
-        )
-        self.audio_names_check.setVisible(False)
-        self.audio_names_check.toggled.connect(self._on_audio_names_toggled)
-        grid.addWidget(self.audio_names_check, 12, 0, 1, 2)
-
-        self.audio_names_box = QWidget()
-        names_layout = QVBoxLayout(self.audio_names_box)
-        names_layout.setContentsMargins(0, 0, 0, 0)
-        names_layout.setSpacing(4)
-        self.audio_names_form = QFormLayout()
-        self.audio_names_form.setContentsMargins(0, 0, 0, 0)
-        self.audio_names_form.setSpacing(4)
-        self.audio_names_form.setLabelAlignment(Qt.AlignLeft)
-        names_layout.addLayout(self.audio_names_form)
-        names_hint = QLabel(
-            "Leave a name empty to keep the original. Names are written to "
-            "the exported file."
-        )
-        names_hint.setWordWrap(True)
-        names_hint.setStyleSheet("color: #5f6f7f; font-size: 10px;")
-        names_layout.addWidget(names_hint)
-        self.audio_names_box.setVisible(False)
-        grid.addWidget(self.audio_names_box, 13, 0, 1, 2)
-
-        # Audio boost
-        self.audio_boost_check = QCheckBox("Audio Boost (normalize volume)")
-        self.audio_boost_check.setChecked(False)
-        grid.addWidget(self.audio_boost_check, 14, 1)
-
-        # Desplegable de Audio Boost avanzado. Va en la misma fila que la
-        # casilla (a su izquierda), cerrado por defecto: el usuario que solo
-        # quiere el boost rápido no ve nada más y el resultado es idéntico
-        # al de siempre.
-        self.audio_fx_toggle = QToolButton()
-        self.audio_fx_toggle.setCheckable(True)
-        self.audio_fx_toggle.setChecked(False)
-        self.audio_fx_toggle.setArrowType(Qt.RightArrow)
-        self.audio_fx_toggle.setText("Avanzado")
-        self.audio_fx_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.audio_fx_toggle.setToolTip(
-            "Abrir para ajustar ecualización, compresión del rango dinámico\n"
-            "y limitación de picos. Sin tocar nada aquí, el boost se aplica\n"
-            "igual que siempre."
-        )
-        grid.addWidget(self.audio_fx_toggle, 14, 0, alignment=Qt.AlignLeft)
-
-        self.audio_fx_panel = AudioFxPanel()
-        self.audio_fx_panel.setVisible(False)
-        grid.addWidget(self.audio_fx_panel, 15, 0, 1, 2)
-
-        self.audio_fx_toggle.toggled.connect(self._on_audio_fx_toggle_clicked)
-        self.audio_fx_panel.changed.connect(self._on_audio_fx_changed)
-
         # Trim
         self.trim_check = QCheckBox("Trim (only export a portion of the video)")
         self.trim_check.toggled.connect(self._on_trim_toggled)
@@ -297,6 +233,17 @@ class SettingsPanel(QWidget):
         grid.addWidget(self.gpu_fast_check, 17, 1)
 
         layout.addWidget(group)
+
+        # Editor de pistas: va DEBAJO de todo, con una fila por pista de audio
+        # como el panel de "Add audio tracks" de Video tools. Aquí viven el
+        # renombrado, el Audio Boost y los efectos, ahora POR pista.
+        self.audio_editor = AudioTracksPanel()
+        self.audio_editor.fx_panel.changed.connect(self._on_audio_fx_changed)
+        # Alias histórico: la ventana ya usaba ``audio_fx_panel`` para conectar
+        # la escucha de los efectos.
+        self.audio_fx_panel = self.audio_editor.fx_panel
+        layout.addWidget(self.audio_editor)
+
         layout.addStretch()
 
         self._on_device_changed()
@@ -328,62 +275,32 @@ class SettingsPanel(QWidget):
             self.codec_combo.addItem(codec_name, codec_id)
 
     def _on_audio_changed(self):
-        # Audio Boost can be applied whenever we are going to re-encode audio.
-        # It is disabled only when audio is completely disabled (-an).
+        # Con Audio = No audio no hay pistas que procesar: el editor se apaga
+        # (sus ajustes se conservan para cuando vuelva el audio).
         audio = self.audio_combo.currentData()
-        self.audio_boost_check.setEnabled(audio != "noaudio")
-        if audio == "noaudio":
-            # Sin audio no hay nada que boostear ni que procesar: se cierra el
-            # desplegable para no ofrecer controles que no harían nada.
-            self.audio_fx_toggle.setChecked(False)
-            self._on_audio_fx_toggled(False)
-        self.audio_fx_toggle.setEnabled(audio != "noaudio")
+        self.audio_editor.set_enabled(audio != "noaudio")
         self._refresh_audio_track_enabled()
 
-    def _on_audio_fx_toggled(self, expanded):
-        """Muestra/oculta el bloque avanzado y actualiza la flecha."""
-        self.audio_fx_panel.setVisible(bool(expanded))
-        self.audio_fx_toggle.setArrowType(
-            Qt.DownArrow if expanded else Qt.RightArrow
-        )
-
     def _on_audio_fx_changed(self):
-        """Persiste la configuración de efectos (merge: no pisa otras claves)."""
+        """Persiste los efectos de la pista que se está editando."""
         try:
-            preferences.set("audio_fx", self.audio_fx_panel.get_effects())
+            preferences.set("audio_fx", self.audio_editor.selected_effects())
         except Exception:
             pass
 
     def restore_audio_fx(self):
-        """Carga los efectos guardados y abre el bloque si había algo activo.
+        """Carga los efectos guardados como punto de partida de cada pista.
 
-        Se llama al construir la ventana. Si el usuario dejó el desplegable
-        abierto, se vuelve a abrir para que no pierda de vista sus ajustes.
+        Se llama al construir la ventana. No activa el boost de ninguna pista:
+        abrir la app no debe cambiar el sonido de un render sin tocar nada.
         """
         try:
             saved = preferences.get("audio_fx", None)
-            expanded = bool(preferences.get("audio_fx_expanded", False))
         except Exception:
-            saved, expanded = None, False
+            saved = None
         if saved:
-            # Sin emitir: la restauración no debe reescribir preferencias.
-            self.audio_fx_panel.set_effects(saved)
-        self.audio_fx_toggle.setChecked(expanded)
-        self._on_audio_fx_toggled(expanded)
+            self.audio_editor.set_default_effects(saved)
         self._on_audio_changed()
-
-    def _on_audio_fx_toggle_clicked(self, checked):
-        self._on_audio_fx_toggled(checked)
-        try:
-            preferences.set("audio_fx_expanded", bool(checked))
-        except Exception:
-            pass
-
-    def _on_audio_names_toggled(self, checked):
-        """Muestra/oculta las líneas de nombre de las pistas."""
-        self.audio_names_box.setVisible(bool(checked))
-        if checked and self._audio_name_edits:
-            self._audio_name_edits[0].setFocus()
 
     def _refresh_audio_track_enabled(self):
         has_tracks = self.audio_track_combo.count() > 0
@@ -399,33 +316,10 @@ class SettingsPanel(QWidget):
         """
         tracks = list(tracks or [])
         self._audio_tracks = tracks
-        # Una fila editable por pista. El título actual queda relleno para
-        # poder corregirlo; dejarlo vacío significa conservar el original.
-        while self.audio_names_form.rowCount():
-            self.audio_names_form.removeRow(0)
-        self._audio_name_edits = []
-        for position, track in enumerate(tracks):
-            if not isinstance(track, dict):
-                continue
-            try:
-                audio_index = int(track.get("audio_index", position))
-            except (TypeError, ValueError, AttributeError):
-                audio_index = position
-            bits = [f"Track {audio_index + 1}"]
-            language = str(track.get("language") or "").strip()
-            codec = str(track.get("codec_name") or "").strip()
-            channels = track.get("channels")
-            if language:
-                bits.append(language)
-            if codec:
-                bits.append(codec.upper())
-            if channels:
-                bits.append(f"{channels} ch")
-            edit = QLineEdit(str(track.get("title") or "").strip())
-            edit.setPlaceholderText("Keep original")
-            edit.setMaxLength(200)
-            self.audio_names_form.addRow(" — ".join(bits), edit)
-            self._audio_name_edits.append(edit)
+        # El editor de pistas (nombre, boost, ganancia y efectos por pista) se
+        # rellena con lo que trae el vídeo; una importación nueva no arrastra
+        # los ajustes del vídeo anterior.
+        self.audio_editor.set_tracks(tracks)
         previous = self.audio_track_combo.currentData()
         self.audio_track_combo.blockSignals(True)
         self.audio_track_combo.clear()
@@ -466,13 +360,6 @@ class SettingsPanel(QWidget):
         visible = bool(tracks)
         self.audio_track_label.setVisible(visible)
         self.audio_track_combo.setVisible(visible)
-        # Cada importación empieza con el renombrado cerrado; los nombres
-        # anteriores no se arrastran a otro vídeo.
-        self.audio_names_check.blockSignals(True)
-        self.audio_names_check.setChecked(False)
-        self.audio_names_check.blockSignals(False)
-        self.audio_names_check.setVisible(visible)
-        self.audio_names_box.setVisible(False)
         self._refresh_audio_track_enabled()
 
     def _on_trim_toggled(self, checked):
@@ -486,6 +373,10 @@ class SettingsPanel(QWidget):
         montada, que es justo lo contrario de lo que el usuario configuró.
         """
         self._join_mode = bool(enabled)
+        # En Join la salida es una sola pista mezclada: el editor cambia a una
+        # fila "Joined timeline audio" y el boost sigue disponible aunque no
+        # haya ningún vídeo importado que sondear.
+        self.audio_editor.set_join_mode(self._join_mode)
         if enabled and self.trim_check.isChecked():
             self.trim_check.setChecked(False)
         self.trim_check.setEnabled(not enabled)
@@ -507,11 +398,12 @@ class SettingsPanel(QWidget):
         self.ai_bitrate_label.setText(text)
 
     def get_settings(self):
-        track_titles = []
-        if self.audio_names_check.isChecked():
-            track_titles = [
-                edit.text().strip() for edit in self._audio_name_edits
-            ]
+        # Una entrada por pista de entrada con su nombre, su boost, su
+        # ganancia y sus efectos. Las claves globales (audio_boost, audio_fx,
+        # audio_track_titles) se derivan de ahí para que Join, la escucha de
+        # efectos y las colas antiguas sigan funcionando igual.
+        track_settings = self.audio_editor.get_tracks()
+        track_titles = [track["title"] for track in track_settings]
         return {
             "mode": self.mode_combo.currentText(),
             "bitrate": self.value_spin.value(),
@@ -523,16 +415,25 @@ class SettingsPanel(QWidget):
             "codec": self.codec_combo.currentData(),
             "format": self.format_combo.currentData(),
             "audio": self.audio_combo.currentData(),
-            "audio_boost": self.audio_boost_check.isChecked(),
-            "audio_fx": self.audio_fx_panel.get_effects(),
+            "audio_boost": self.audio_editor.any_boost(),
+            "audio_fx": self.audio_editor.effects_for_global(),
             "audio_stream_index": self.audio_track_combo.currentData(),
             "audio_stream_label": self.audio_track_combo.currentText(),
             "audio_track_titles": track_titles,
+            "audio_track_settings": track_settings,
             "trim": self.trim_check.isChecked(),
             "start_time": self.start_edit.text() if self.trim_check.isChecked() else None,
             "end_time": self.end_edit.text() if self.trim_check.isChecked() else None,
             "gpu_fast": self.gpu_fast_check.isChecked(),
         }
+
+    def selected_audio_effects(self):
+        """Efectos de la pista seleccionada en el editor (escucha previa)."""
+        return self.audio_editor.selected_effects()
+
+    def selected_audio_stream_index(self):
+        """Índice de la pista seleccionada en el editor (escucha previa)."""
+        return self.audio_editor.selected_index()
 
     def set_device(self, device_name):
         # Buscar un device que contenga el nombre recomendado (CPU, NVIDIA, AMD, Intel)

@@ -283,6 +283,27 @@ def _clip_input_args(clip: Clip) -> list[str]:
     ]
 
 
+def _join_audio_chain(settings: dict) -> str:
+    """Filtros del audio mezclado: boost del editor y su ganancia.
+
+    La timeline tiene UNA pista de audio (el concat), así que los ajustes del
+    editor en modo Join (boost, efectos y ganancia de esa fila) se aplican al
+    mezclado completo. Sin boost y sin ganancia queda ``anull``, que es lo que
+    había antes.
+    """
+    from src.ffmpeg.runner import build_boost_filter, join_audio_gain_db
+
+    parts = []
+    if bool(settings.get("audio_boost")):
+        boost = build_boost_filter(dict(settings), None)
+        if boost:
+            parts.append(boost)
+    gain = join_audio_gain_db(settings)
+    if abs(gain) > 1e-9:
+        parts.append(f"volume={gain:.2f}dB")
+    return ",".join(parts) or "anull"
+
+
 def build_join_graph(clips: Sequence[Clip], settings: dict | None = None,
                      video_only: bool = False,
                      audio_only: bool = False) -> JoinGraph:
@@ -356,30 +377,13 @@ def build_join_graph(clips: Sequence[Clip], settings: dict | None = None,
         )
         # El boost va DESPUÉS del concat: una sola medición para toda la
         # timeline y un nivel coherente entre clips.
-        if bool(settings.get("audio_boost")):
-            from src.ffmpeg.runner import build_boost_filter
-
-            boost = build_boost_filter(dict(settings), None)
-            if boost:
-                chains.append(f"[aout0]{boost}[aout]")
-            else:
-                chains.append("[aout0]anull[aout]")
-        else:
-            chains.append("[aout0]anull[aout]")
+        chains.append(f"[aout0]{_join_audio_chain(settings)}[aout]")
     elif audio_enabled:
         # Audio-only (encode de audio en paralelo): sin vídeo que mapear.
         chains.append(
             f"{concat_inputs}concat=n={len(clips)}:v=0:a=1[aout0]"
         )
-        if bool(settings.get("audio_boost")):
-            from src.ffmpeg.runner import build_boost_filter
-
-            boost = build_boost_filter(dict(settings), None)
-            chains.append(
-                f"[aout0]{boost}[aout]" if boost else "[aout0]anull[aout]"
-            )
-        else:
-            chains.append("[aout0]anull[aout]")
+        chains.append(f"[aout0]{_join_audio_chain(settings)}[aout]")
     else:
         chains.append(f"{concat_inputs}concat=n={len(clips)}:v=1:a=0[vout]")
 

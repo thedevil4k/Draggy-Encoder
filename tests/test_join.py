@@ -106,6 +106,45 @@ def test_build_join_graph_puts_loudnorm_after_concat(tmp_path):
     assert graph.filter_complex.index("concat=") < graph.filter_complex.index("loudnorm")
 
 
+def test_build_join_graph_applies_the_join_editor_boost_and_gain(tmp_path):
+    """El editor en modo Join procesa la pista mezclada: boost y ganancia."""
+    a = tmp_path / "a.mp4"
+    a.write_bytes(b"x")
+    settings = {
+        "audio": "copy", "audio_boost": True,
+        "audio_track_settings": [
+            {"audio_index": 0, "title": "", "boost": True,
+             "gain_db": -3.0, "effects": {}},
+        ],
+    }
+    graph = build_join_graph([_clip(str(a))], settings)
+    tail = graph.filter_complex.split(";")[-1]
+    assert "loudnorm=" in tail
+    assert "volume=-3.00dB" in tail
+    assert tail.endswith("[aout]")
+
+    plain = build_join_graph([_clip(str(a))], {"audio": "copy"})
+    assert plain.filter_complex.endswith("[aout0]anull[aout]")
+
+
+def test_build_join_graph_applies_gain_without_boost(tmp_path):
+    """La ganancia del Join funciona con el Audio Boost apagado."""
+    a = tmp_path / "a.mp4"
+    a.write_bytes(b"x")
+    settings = {
+        "audio": "copy", "audio_boost": False,
+        "audio_track_settings": [
+            {"audio_index": 0, "title": "", "boost": False,
+             "gain_db": -3.0, "effects": {}},
+        ],
+    }
+    graph = build_join_graph([_clip(str(a))], settings)
+    tail = graph.filter_complex.split(";")[-1]
+    assert "volume=-3.00dB" in tail
+    assert "loudnorm" not in tail
+    assert "anull" not in tail
+
+
 def test_validate_clips_reports_missing_file_and_bad_range(tmp_path):
     missing = _clip(str(tmp_path / "nope.mp4"))
     bad = _clip(str(tmp_path / "bad.mp4"), 5, 2)

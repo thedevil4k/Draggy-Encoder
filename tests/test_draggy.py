@@ -7830,6 +7830,40 @@ def test_build_args_writes_the_renamed_audio_titles():
     assert "-metadata:s:a:1" not in one
 
 
+def test_join_mode_keeps_audio_boost_without_an_imported_video(qapp):
+    """Una timeline Join sin vídeo importado conserva el Audio Boost."""
+    from src.ui.settings_panel import SettingsPanel
+
+    panel = SettingsPanel(hardware_info={})
+    panel.show()
+    panel.set_join_mode(True)
+    editor = panel.audio_editor
+
+    assert editor.isVisible()
+    assert editor.track_list.count() == 1
+    assert "Joined timeline audio" in editor.track_list.item(0).text()
+    assert editor.boost_box.isEnabled()
+    # La timeline exporta una pista mezclada: no hay nombre por pista.
+    assert not editor.name_edit.isEnabled()
+    assert panel.get_settings()["audio_boost"] is False
+
+    editor.boost_box.setChecked(True)
+    editor.gain_spin.setValue(-3.0)
+    settings = panel.get_settings()
+    assert settings["audio_boost"] is True
+    assert len(settings["audio_track_settings"]) == 1
+    track = settings["audio_track_settings"][0]
+    assert track["boost"] is True
+    assert track["gain_db"] == -3.0
+    assert track["title"] == ""
+
+    # Al salir del Join sin pistas reales, el editor se oculta y el boost
+    # de la timeline no se queda pegado al siguiente render.
+    panel.set_join_mode(False)
+    assert editor.isVisible() is False
+    assert panel.get_settings()["audio_boost"] is False
+
+
 def test_parse_audio_stream_index():
     """parse_audio_stream_index normaliza None/válido/-1 e inválido."""
     from src.ffmpeg.runner import KEEP_ALL_AUDIO, parse_audio_stream_index
@@ -7859,17 +7893,26 @@ def test_settings_panel_exposes_selected_audio_track(qapp):
     assert panel.audio_track_combo.itemData(0) == -1
     # Por defecto conserva TODAS las pistas.
     assert panel.get_settings()["audio_stream_index"] == -1
-    # El renombrado está disponible y cerrado hasta marcar la casilla.
-    assert panel.audio_names_check.isVisible()
-    assert not panel.audio_names_check.isChecked()
-    assert panel.get_settings()["audio_track_titles"] == []
-    assert len(panel._audio_name_edits) == 2
-    panel.audio_names_check.setChecked(True)
-    assert panel.audio_names_box.isVisible()
-    panel._audio_name_edits[1].setText("Castellano")
+    # El editor de pistas trae una fila por pista, con su nombre actual.
+    assert panel.audio_editor.isVisible()
+    assert panel.audio_editor.track_list.count() == 2
+    assert panel.get_settings()["audio_track_titles"] == ["English", "Español"]
+
+    editor = panel.audio_editor
+    editor.track_list.setCurrentRow(1)
+    editor.name_edit.setText("Castellano")
+    editor.name_edit.textEdited.emit("Castellano")
     assert panel.get_settings()["audio_track_titles"] == [
         "English", "Castellano",
     ]
+
+    # El boost es POR pista: activarlo en la segunda no toca a la primera.
+    editor.boost_box.setChecked(True)
+    settings = panel.get_settings()
+    assert settings["audio_boost"] is True
+    assert settings["audio_track_settings"][1]["boost"] is True
+    assert settings["audio_track_settings"][0]["boost"] is False
+
     # Elegir una pista concreta sigue funcionando (Español = índice 1).
     panel.audio_track_combo.setCurrentIndex(2)
     settings = panel.get_settings()

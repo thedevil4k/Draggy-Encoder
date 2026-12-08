@@ -230,24 +230,35 @@ alone.
 - Installing **PyTorch** installs them too, so a `.pth`-only workflow works
   after installing either one.
 
-### Audio Boost: two levels
+### Audio tracks editor
 
-- **Quick:** just the *Audio Boost (normalize volume)* checkbox. It applies the
-  usual two-pass EBU R128 normalization (`loudnorm` `I=-16` / `TP=-1.5` /
-  `LRA=11`) and raises the volume to the streaming standard with nothing to
-  configure.
-- **Detailed:** the *Avanzado* tab next to the checkbox opens an equalizer
-  (bass/mid/treble), a dynamic-range compressor (threshold, ratio, attack,
-  release, with presets) and a peak limiter.
+The **Audio tracks** section at the bottom of the window has one row per audio
+track of the imported video, with the same list style as *Add audio tracks* in
+Video tools. For the selected track you can:
 
-The options in the dropdown **alter the boost itself**, they are not stacked on
-top of it: the normalization is recalculated to let the equalizer and the
-compressor do their job. With nothing enabled the boost behaves exactly as it
-does with the dropdown closed, so merely opening it never changes the sound.
+- rename it (the name is written to the exported file; an empty name keeps the
+  original);
+- enable its own **Audio Boost**, the usual two-pass EBU R128 normalization
+  (`loudnorm` `I=-16` / `TP=-1.5` / `LRA=11`) for THAT track;
+- add its own gain in dB, with or without the boost;
+- open the equalizer (bass/mid/treble), the dynamic-range compressor
+  (threshold, ratio, attack, release, with presets) and the peak limiter.
 
-*Escuchar efecto* plays a short excerpt of the track with the current settings
-applied; while it is playing, moving any control returns updated audio so you
-can tune by ear, and *Parar* stops it.
+Each track is measured and filtered on its own: boosting the second track does
+not touch the first, and a track with nothing enabled is copied untouched. The
+effects **alter the boost of that track**, they are not stacked on top of it:
+the normalization is recalculated to let the equalizer and the compressor do
+their job, and with nothing enabled it is exactly the classic boost.
+
+With a **Join videos** timeline the editor shows a single *Joined timeline
+audio* row, even when no video was imported into the main window: the timeline
+joins every clip into one audio track, so its Audio Boost, gain and effects
+apply to the whole mix. The per-track name field is disabled there because
+there is no per-source track to name.
+
+*Escuchar efecto* plays a short excerpt of the selected track with the current
+settings applied; while it is playing, moving any control returns updated audio
+so you can tune by ear, and *Parar* stops it.
 
 ## Portable builds
 

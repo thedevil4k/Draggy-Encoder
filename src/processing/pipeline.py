@@ -24,16 +24,20 @@ from src.ffmpeg.runner import (
     KEEP_ALL_AUDIO,
     _parse_time_to_seconds,
     audio_title_args,
+    audio_track_plan,
+    audio_tracks_need_rework,
     build_args,
     build_join_args,
     build_boost_filter,
     build_per_stream_boost_args,
+    build_track_audio_args,
     extract_frame,
     get_video_info,
     health_check_ffmpeg,
     keeps_all_audio,
     parse_audio_stream_index,
     run_ffmpeg,
+    track_codec_args,
 )
 from src.ffmpeg.process_supervisor import (
     ProcessSupervisor,
@@ -358,6 +362,10 @@ def _needs_audio_reencode(settings):
     audio_boost = bool(settings.get("audio_boost", False))
     if audio == "noaudio":
         return False
+    # El editor de pistas puede pedir boost o ganancia en UNA pista aunque la
+    # ruta global sea "copy": eso también obliga a recodificar (solo esa).
+    if audio_tracks_need_rework(settings):
+        return True
     if audio == "copy" and not audio_boost:
         return False
     return True
@@ -1549,6 +1557,7 @@ def compress_video_with_ai(
             join_graph is not None
             or _audio_boost
             or _audio_codec != "copy"
+            or audio_tracks_need_rework(settings)
         )
     )
     if _has_audio_phase:
@@ -3183,20 +3192,40 @@ def _encode_audio_parallel(ffmpeg_path, input_path, settings,
         audio_map = f"0:a:{audio_stream_index}?"
     # Con una medición por pista, cada una lleva su filtro: un único -af con
     # la medición de la primera dejaba a las demás con la ganancia de otra.
+    # El editor de pistas manda un ajuste por pista (boost, ganancia, efectos):
+    # cada una lleva su cadena y las que no piden nada se copian tal cual.
+    plan = audio_track_plan(settings, loudnorm_meas)
+    track_args, filtered_tracks = ([], [])
+    if plan:
+        track_args, filtered_tracks = build_track_audio_args(plan)
     por_pista = []
-    if audio_boost:
+    if not plan and audio_boost:
         por_pista = build_per_stream_boost_args(settings, loudnorm_meas)
-    if por_pista:
+    if track_args:
+        cmd.extend(track_args)
+    elif por_pista:
         cmd.extend(por_pista)
     else:
         cmd.extend(["-map", audio_map])
     cmd.extend([
         "-vn",
         "-threads", "0",
-        "-c:a", enc_a,
-        "-b:a", "192k",
     ])
-    if audio_boost and not por_pista and "-af" in mux_args:
+    if plan:
+        # Una pista con filtro (boost o ganancia) no se puede copiar. Con el
+        # boost global apagado, _audio_mux_args devuelve "copy" aunque el
+        # editor pida ganancia en ESTA pista: ese filtro necesita un codec.
+        # Las pistas sin filtro se copian en vez de heredar la normalización
+        # global de otra pista.
+        track_codec = enc_a
+        if track_codec == "copy":
+            track_codec = (
+                "libopus" if str(container_format).lower() == "webm" else "aac"
+            )
+        cmd.extend(track_codec_args(plan, filtered_tracks, track_codec))
+    else:
+        cmd.extend(["-c:a", enc_a, "-b:a", "192k"])
+    if audio_boost and not plan and not por_pista and "-af" in mux_args:
         af = mux_args[mux_args.index("-af") + 1]
         cmd.extend(["-af", af])
     if enc_a == "libopus":
