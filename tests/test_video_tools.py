@@ -13,6 +13,26 @@ def _args(tool_id, output="out.mp4", options=None, **kwargs):
     )
 
 
+def test_multiaudio_output_titles_keep_base_then_added_order():
+    options = {
+        "base_titles": ["spanish", "english"],
+        "tracks": [
+            {"path": "dub.mp4", "title": "French dub"},
+            {"path": "C:/audio/latino.m4a", "title": ""},
+        ],
+    }
+    assert video_tools.output_audio_titles(options, 2) == [
+        "spanish", "english", "French dub", "latino"
+    ]
+
+
+def test_multiaudio_output_titles_fall_back_to_source_names():
+    options = {"base_titles": ["", "english"], "tracks": []}
+    assert video_tools.output_audio_titles(
+        options, 2, ["original one", "original two"]
+    ) == ["original one", "english"]
+
+
 def test_pixelate_builds_filter_and_audio():
     args = _args("pixelate", options={"block": 24}, has_audio=True)
     assert "pixelize=w=24:h=24:mode=avg" in args

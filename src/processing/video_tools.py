@@ -281,6 +281,38 @@ def _audio_boost_filter(measurements: dict, out_index: int, amplify_db: float,
     return f"volume={gain:.2f}dB"
 
 
+def output_audio_titles(options: dict, base_tracks: int,
+                        input_titles: list[str] | None = None) -> list[str]:
+    """Nombres de las pistas de audio de salida, en orden.
+
+    Primero van las pistas que ya trae el vídeo (en su orden) y después las
+    añadidas. Una pista sin nombre nuevo conserva el que tenía: ``input_titles``
+    es lo que FFprobe leyó del archivo de entrada.
+    """
+    options = dict(options or {})
+    base_names = options.get("base_titles")
+    base_names = list(base_names) if isinstance(base_names, (list, tuple)) else []
+    source_names = list(input_titles or [])
+    titles: list[str] = []
+    for index in range(max(0, int(base_tracks))):
+        title = ""
+        if index < len(base_names):
+            title = str(base_names[index] or "").strip()
+        if not title and index < len(source_names):
+            title = str(source_names[index] or "").strip()
+        titles.append(title)
+    for entry in options.get("tracks") or []:
+        if isinstance(entry, str):
+            entry = {"path": entry}
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            title = os.path.splitext(os.path.basename(str(entry.get("path") or "")))[0]
+        titles.append(title)
+    return titles
+
+
 def _multiaudio_container(options: dict) -> str:
     container = str(options.get("container") or "mkv").strip().lower()
     if container not in ("mkv", "mp4"):

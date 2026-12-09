@@ -177,6 +177,36 @@ def _execute_plan(ffmpeg_path, plan, abort_event, on_progress, on_stage):
             return "", "FFmpeg finished but no parts were created."
     elif not os.path.isfile(target):
         return "", "FFmpeg finished but the output file is missing."
+
+    if (
+        plan.tool_id == "multiaudio"
+        and not plan.is_directory
+        and str(options.get("container") or "mkv").strip().lower() == "mp4"
+    ):
+        # FFmpeg guarda el título en ``udta/titl`` y VLC lee ``udta/name``.
+        # Sin este paso el menú de audio sigue enseñando el idioma.
+        try:
+            from src.ffmpeg.runner import get_audio_streams
+            from src.ffmpeg.track_names import write_audio_track_names
+            from src.processing.video_tools import output_audio_titles
+
+            source_titles = [
+                str(track.get("title") or "")
+                for track in get_audio_streams(ffmpeg_path, plan.input_path)
+            ]
+            base_tracks = (
+                plan.audio_track_count
+                if plan.audio_track_count is not None
+                else (1 if plan.has_audio else 0)
+            )
+            titles = output_audio_titles(
+                options, base_tracks, source_titles
+            )
+            write_audio_track_names(target, titles)
+        except Exception:
+            # El vídeo ya está bien: un fallo aquí deja el nombre como lo
+            # dejó FFmpeg y no invalida la herramienta.
+            pass
     return target, ""
 
 
