@@ -7830,6 +7830,118 @@ def test_build_args_writes_the_renamed_audio_titles():
     assert "-metadata:s:a:1" not in one
 
 
+def _mp4_box(kind, payload):
+    import struct
+
+    return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+
+def _mp4_audio_trak(title, offsets=None):
+    """Un trak de audio mínimo, con el ``titl`` que escribe FFmpeg ahora."""
+    hdlr = _mp4_box(b"hdlr", b"\x00\x00\x00\x00" + b"\x00\x00\x00\x00" + b"soun" + b"\x00" * 12)
+    stbl = b""
+    if offsets is not None:
+        import struct
+
+        payload = b"\x00\x00\x00\x00" + struct.pack(">I", len(offsets))
+        payload += b"".join(struct.pack(">I", value) for value in offsets)
+        stbl = _mp4_box(b"stbl", _mp4_box(b"stco", payload))
+    udta = _mp4_box(b"udta", _mp4_box(b"titl", b"\x00\x00\x00\x00\x55\xc4" + title.encode() + b"\x00"))
+    return _mp4_box(b"trak", _mp4_box(b"mdia", hdlr + stbl) + udta)
+
+
+def _mp4_track_names(path):
+    """Nombres ``udta/name`` de cada pista de audio, en orden."""
+    from src.ffmpeg import track_names
+
+    data = path.read_bytes()
+    moov = next(b for b in track_names._iter(data, 0, len(data)) if b[0] == b"moov")
+    names = []
+    for kind, pos, size, header in track_names._iter(data, moov[1] + 8, moov[1] + moov[2]):
+        if kind != b"trak":
+            continue
+        trak = data[pos:pos + size]
+        for inner_kind, inner_pos, inner_size, inner_header in track_names._iter(trak, 8, len(trak)):
+            if inner_kind != b"udta":
+                continue
+            for name_kind, name_pos, name_size, name_header in track_names._iter(
+                trak, inner_pos + inner_header, inner_pos + inner_size
+            ):
+                if name_kind == b"name":
+                    names.append(trak[name_pos + name_header:name_pos + name_size].decode())
+    return names
+
+
+def test_mp4_track_names_use_the_atom_vlc_reads(tmp_path):
+    """El nombre va a ``udta/name``: VLC ignora ``titl`` y enseña el idioma."""
+    from src.ffmpeg.track_names import write_audio_track_names
+
+    path = tmp_path / "two_tracks.mp4"
+    moov = _mp4_box(b"moov", _mp4_audio_trak("spanish") + _mp4_audio_trak("english"))
+    path.write_bytes(_mp4_box(b"ftyp", b"isom\x00\x00\x02\x00") + _mp4_box(b"mdat", b"x" * 64) + moov)
+
+    assert write_audio_track_names(str(path), ["spanish", "english"]) is True
+    assert _mp4_track_names(path) == ["spanish", "english"]
+    # El archivo sigue siendo cajas MP4 válidas (tamaños coherentes).
+    from src.ffmpeg import track_names
+
+    data = path.read_bytes()
+    assert sum(size for _k, _p, size, _h in track_names._iter(data, 0, len(data))) == len(data)
+
+
+def test_mp4_track_names_shift_chunk_offsets_when_moov_is_first(tmp_path):
+    """Con ``moov`` delante, los ``stco`` se desplazan por el tamaño añadido."""
+    import struct
+
+    from src.ffmpeg import track_names
+
+    path = tmp_path / "faststart.mp4"
+    moov = _mp4_box(
+        b"moov",
+        _mp4_audio_trak("uno", offsets=[1000])
+        + _mp4_audio_trak("dos", offsets=[2000]),
+    )
+    path.write_bytes(
+        _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00")
+        + moov
+        + _mp4_box(b"mdat", b"x" * 64)
+    )
+    old_size = len(moov)
+
+    assert track_names.write_audio_track_names(str(path), ["uno", "dos"]) is True
+    data = path.read_bytes()
+    new_moov = next(
+        box for box in track_names._iter(data, 0, len(data)) if box[0] == b"moov"
+    )
+    delta = new_moov[2] - old_size
+    assert delta > 0
+    offsets = []
+    for kind, pos, size, _header in track_names._iter(
+        data, new_moov[1] + 8, new_moov[1] + new_moov[2]
+    ):
+        if kind != b"trak":
+            continue
+        trak = data[pos:pos + size]
+        for inner_kind, inner_pos, inner_size, inner_header in track_names._iter(
+            trak, 8, len(trak)
+        ):
+            if inner_kind != b"mdia":
+                continue
+            for stbl_kind, stbl_pos, stbl_size, stbl_header in track_names._iter(
+                trak, inner_pos + inner_header, inner_pos + inner_size
+            ):
+                if stbl_kind != b"stbl":
+                    continue
+                for stco_kind, stco_pos, stco_size, stco_header in track_names._iter(
+                    trak, stbl_pos + stbl_header, stbl_pos + stbl_size
+                ):
+                    if stco_kind == b"stco":
+                        offsets.append(
+                            struct.unpack_from(">I", trak, stco_pos + stco_header + 8)[0]
+                        )
+    assert offsets == [1000 + delta, 2000 + delta]
+
+
 def test_join_mode_keeps_audio_boost_without_an_imported_video(qapp):
     """Una timeline Join sin vídeo importado conserva el Audio Boost."""
     from src.ui.settings_panel import SettingsPanel

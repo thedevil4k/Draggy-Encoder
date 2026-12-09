@@ -640,6 +640,12 @@ def compress_video(ffmpeg_path, input_path, output_path, settings,
         ) if result else (False, "FFmpeg returned a failure code.")
         if valid:
             os.replace(temp_output, output_path)
+            # FFmpeg reciente escribe el nombre de pista en ``udta/titl`` y
+            # VLC no lo lee. Añadimos ``udta/name`` (lo que sí enseña) sin
+            # recodificar; si falla, el render ya está bien y solo queda el
+            # nombre como antes.
+            from src.ffmpeg.track_names import apply_to_render
+            apply_to_render(ffmpeg_path, input_path, output_path, settings)
             _emit_phase(phase_cb, "progress", "compress", pct=100)
             _emit_phase(phase_cb, "end", "compress")
             if audio_boost_active:
@@ -2417,6 +2423,8 @@ def compress_video_with_ai(
         logger.error("Could not publish AI output %s: %s", final_output_path, exc)
         _cleanup_path(output_path)
         return False
+    from src.ffmpeg.track_names import apply_to_render
+    apply_to_render(ffmpeg_path, input_path, final_output_path, settings)
 
     if status_callback:
         elapsed = time.time() - t_start
